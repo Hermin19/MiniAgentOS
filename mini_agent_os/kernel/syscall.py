@@ -6,7 +6,7 @@ from typing import Awaitable, Callable, Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mini_agent_os.config import KernelConfig, PermissionPolicy
-from mini_agent_os.kernel.acb import ACB, SyscallRequest
+from mini_agent_os.kernel.acb import ACB, Capability, ProcessPermissions, SyscallRequest
 from mini_agent_os.kernel.ports import Event, TransactionPort
 from mini_agent_os.kernel.waits import Wait
 
@@ -56,6 +56,8 @@ class SyscallSpec:
     kind: CallKind = "io"
     description: str = ""
     audit: Callable[[dict], Event] | None = None
+    requires: tuple[Capability, ...] = ()
+    authorize_args: Callable[[ProcessPermissions, BaseModel], str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -90,10 +92,22 @@ class SyscallGateway:
             raise ValueError(f"Duplicate syscall: {spec.name}")
         self._registry[spec.name] = spec
 
-    def available_syscalls(self) -> list[dict]:
+    def available_syscalls(self, permissions: ProcessPermissions | None = None) -> list[dict]:
         return [{"name": spec.name, "description": spec.description,
                  "parameters": spec.args_model.model_json_schema()}
-                for spec in self._registry.values()]
+                for spec in self._registry.values()
+                if permissions is None or not self.missing_permissions(permissions, spec)]
+
+    @staticmethod
+    def missing_permissions(permissions: ProcessPermissions, spec: SyscallSpec) -> tuple[str, ...]:
+        return tuple(name for name in spec.requires if not getattr(permissions, name))
+
+    def permission_error(self, permissions: ProcessPermissions, call: PreparedCall) -> dict | None:
+        missing = self.missing_permissions(permissions, call.spec)
+        if missing:
+            return {"error": "PERMISSION_DENIED", "missing": missing}
+        error = call.spec.authorize_args(permissions, call.args) if call.spec.authorize_args else None
+        return {"error": error} if error else None
 
     def prepare(self, request: SyscallRequest) -> PreparedCall:
         try:

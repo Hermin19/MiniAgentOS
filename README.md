@@ -1,4 +1,4 @@
-# MiniAgentOS · Work Orders 01–07
+# MiniAgentOS · Work Orders 01–08
 
 面向课设的单机 Agent 微内核。支持协作式调度、SQLite 检查点、人工审批、权限网关、父子进程协作、IPC 邮箱与上下文换页。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
 
@@ -23,6 +23,16 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 ```
 
 无需激活虚拟环境。测试使用临时目录，演示也使用临时磁盘数据库，结束后自动清理。演示展示三个进程轮转、预算超限、人工挂起，以及新内核接续人工回复。
+
+## WO08 模型连通性和执行权限
+
+上次 DeepSeek 请求经过失效的 Windows 代理时，可在项目本地 `.env` 加上 `LLM_TRUST_ENV=false`。Shell 和 Web 在真实模型模式下默认先查询模型列表。加 `--strict-preflight` 可在探测失败时停止启动。
+
+```powershell
+.\.venv\Scripts\python.exe -m mini_agent_os.web --env-file .env --strict-preflight --db sort-live.db --workspace "D:\001Myprojects\myds" --port 8770
+```
+
+启动输出和 Web 顶部显示探测结果。推理失败后可在时间线查看脱敏原因和 `LLM_RETRY`。Shell 提交时可用 `--deny exec_python` 限制权限，Web 可在 **Process permissions** 取消勾选。Python 工具默认仍用子进程，已安装本地 Docker 并准备镜像时可用 `--exec-backend docker`。具体配置和演示见 [WO08 验收记录](docs/ACCEPTANCE.md#wo08)。
 
 ## WO07 工作区工具和文件交付
 
@@ -226,7 +236,7 @@ asyncio.run(main())
 - `PAUSED` 保持暂停，直到调用 `resume(pid)`。中断前已请求暂停的推理或 I/O 在恢复时也停入 `PAUSED`。
 - `TERMINATED` / `KILLED` 保持终态，禁止恢复。
 
-这是检查点恢复语义。进程在响应尚未提交时崩溃，推理可能重做，该次未落盘的外部 API 费用也无法仅靠 SQLite 还原。工具可能已产生副作用，但结果尚未提交；恢复观测能提示模型核对状态，不能保证模型不重复调用，也不是 exactly-once。当前每个数据库只支持一个活跃内核实例，不包含多内核协调锁。
+进程在响应尚未提交时崩溃，推理可能重做，该次未落盘的外部 API 费用也无法仅靠 SQLite 还原。工具可能已产生副作用，但结果尚未提交，恢复观测会提示模型核对状态。WO08 内核持有 `<数据库>.lock` 排他锁，确保同一磁盘库同时只有一个 WO08 实例。跨版本切换前请先停止旧实例。
 
 普通工具经历 `RUNNING -> WAITING_IO -> READY`，经人工批准的工具经历 `WAITING_HUMAN -> WAITING_IO -> READY`。执行前先提交含 pending 指令的 `WAITING_IO` 检查点，结束后单事务写入观测并清空 pending。`close()` 等待已获准的 I/O 完成后关闭数据库；取消 Python 工具任务会触发进程清理。直接杀掉整个内核不保证已有子进程同时退出。
 
@@ -318,4 +328,4 @@ LLM_JSON_MODE=json_object
 
 `LLMConfig.json_mode` 支持 `json_object`（默认）、`json_schema`、`prompt_only`。严格 Schema 使用已注册参数模型生成对象结构，syscall 与 args 的对应关系仍由网关校验；模型服务必须支持所选模式，不支持时应明确切换配置。解析器允许 Markdown 代码块或少量前后缀，拒绝重复键、多个对象及非法参数结构。格式错误作为正常计费的观测反馈给下一步，不立即强杀。
 
-优先记账 `usage.total_tokens`；缺失时按完整请求及回复的 UTF-8 字节数保守估算并打日志标记，估算不是服务商计费数据。SDK 自动重试关闭，避免隐藏的重复请求和费用。网络或 API 错误只终止对应 PID；如出现 `LLM_ERROR:APIConnectionError`，检查出错终端的代理及服务连通性后再运行。不要关闭 TLS 校验解决连接问题。
+优先记账 `usage.total_tokens`。缺失时按完整请求及回复的 UTF-8 字节数估算并打日志标记。驱动对瞬态错误默认最多重试两次，每次记入 `LLM_RETRY`。最终失败只终止对应 PID，`ERROR` 事件附脱敏诊断。真实服务商可能对超时或断连前已收到的尝试计费。

@@ -1,6 +1,6 @@
 """Dependency contracts shared by the kernel and adapters."""
 from abc import ABC, abstractmethod
-from typing import AsyncContextManager, NamedTuple, Protocol
+from typing import AsyncContextManager, Awaitable, Callable, NamedTuple, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -23,11 +23,41 @@ class LLMResponse(BaseModel):
         return self
 
 
+class NetworkDiagnostic(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    category: str
+    sanitized_message: str
+    endpoint: str
+    proxy_used: str | None
+
+
+class ConnectivityReport(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    ok: bool
+    latency_ms: float
+    category: str | None = None
+    sanitized_message: str
+    endpoint: str
+    proxy_used: str | None
+
+
+class LLMNetworkError(RuntimeError):
+    def __init__(self, diagnostic: NetworkDiagnostic) -> None:
+        super().__init__(diagnostic.sanitized_message)
+        self.diagnostic = diagnostic
+
+
 class BaseLLMDriver(ABC):
     @abstractmethod
     async def step(self, messages: list[dict], available_syscalls: list[dict]) -> LLMResponse:
         """Return one validated syscall and its reported total token consumption."""
         raise NotImplementedError
+
+    async def step_with_events(self, messages: list[dict], available_syscalls: list[dict],
+                               emit: Callable[["Event"], Awaitable[None]]) -> LLMResponse:
+        return await self.step(messages, available_syscalls)
 
 
 class Event(NamedTuple):

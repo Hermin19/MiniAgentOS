@@ -22,10 +22,10 @@ class Sleep(SyscallArgs):
 def register_sync(gateway: SyscallGateway) -> None:
     gateway.register(SyscallSpec("sys_wait_child", WaitChild, PermissionLevel.L0,
         lambda args: Wait(S.WAITING_CHILD, args.timeout_sec, args.child_pid), "sync",
-        "Wait for a direct child to exit. Omit child_pid to wait for any active child."))
+        "Wait for a direct child to exit. Omit child_pid to wait for any active child.", requires=("ipc",)))
     gateway.register(SyscallSpec("sys_wait_msg", WaitMessage, PermissionLevel.L0,
         lambda args: Wait(S.WAITING_MSG, args.timeout_sec), "sync",
-        "Block until mail arrives and consume up to 50 unread messages."))
+        "Block until mail arrives and consume up to 50 unread messages.", requires=("ipc",)))
     gateway.register(SyscallSpec("sys_sleep", Sleep, PermissionLevel.L0,
         lambda args: Wait(S.SLEEPING, args.seconds), "sync",
         "Sleep for up to 300 seconds without consuming inference steps."))

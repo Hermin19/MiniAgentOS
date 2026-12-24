@@ -54,6 +54,16 @@ async function api(path, data, version) {
 function overview(s) {
   mode = s.mode;
   $("mode").textContent = mode.toUpperCase();
+  const preflight = s.connectivity;
+  const modelStatus = $("model-connectivity");
+  modelStatus.hidden = !preflight;
+  modelStatus.classList.toggle("failed", Boolean(preflight && !preflight.ok));
+  if (preflight) {
+    const state = preflight.ok ? "Model reachable" : preflight.category;
+    modelStatus.textContent = state + " · " + Math.round(preflight.latency_ms) + " ms · " +
+      preflight.endpoint + " via " + (preflight.proxy_used || "direct") +
+      (preflight.ok ? "" : " · " + preflight.sanitized_message);
+  }
   $("database").textContent = s.db_path.split(/[\\/]/).pop();
   $("database").title = s.db_path + "\n" + s.workspace_root;
   const c = s.counts;
@@ -287,6 +297,8 @@ function inspect(p) {
   if (p.received_grants) {
     meta.append(el("div", "Received file grants", "label"), el("p", num(p.received_grants)));
   }
+  const denied = Object.entries(p.permissions || {}).filter(([, allowed]) => !allowed).map(([key]) => key);
+  if (denied.length) meta.append(el("div", "Denied permissions", "label"), el("p", denied.join(", ")));
   if (p.children.length) {
     meta.append(el("div", "Children", "label"));
     for (const child of p.children) {
@@ -364,6 +376,11 @@ $("task-form").onsubmit = e => {
   e.preventDefault();
   const form = e.currentTarget, data = Object.fromEntries(new FormData(form));
   for (const key of ["priority", "token_budget", "max_steps"]) data[key] = Number(data[key]);
+  data.permissions = {};
+  for (const input of form.querySelectorAll('input[name^="allow-"]')) {
+    data.permissions[input.name.slice(6)] = input.checked;
+    delete data[input.name];
+  }
   perform(form, form.querySelector(".error"), async () => {
     await submit(data);
     $("submit-dialog").close();

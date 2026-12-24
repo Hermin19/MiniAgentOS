@@ -20,6 +20,7 @@ async def get_process_info(ctx: CallContext, args: SyscallArgs) -> dict:
         "tree_token_used": root.token_budget - remaining, "tree_token_budget": root.token_budget,
         "tree_token_remaining": max(0, remaining), "shared_tree_budget": ctx.config.scheduler.shared_tree_budget,
         "memory_pages_count": counts["memory_pages"], "unread_ipc_count": counts["unread_ipc"],
+        "permissions": p.permissions.model_dump(),
     }
 
 

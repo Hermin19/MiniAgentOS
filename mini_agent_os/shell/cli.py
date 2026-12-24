@@ -14,8 +14,9 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.live import Live
 
+from mini_agent_os.drivers.storage import DatabaseLockedError
 from mini_agent_os.kernel.core import Kernel
-from mini_agent_os.runtime import add_runtime_arguments, build_kernel, close_driver, runtime_mode
+from mini_agent_os.runtime import add_runtime_arguments, build_kernel, check_model, close_driver, runtime_mode
 from mini_agent_os.shell import render
 from mini_agent_os.shell.commands import ShellController, split_commands
 
@@ -124,9 +125,11 @@ async def interact(kernel: Kernel, console: Console, session: PromptSession | No
         kernel.stop()
 
 
-async def run_shell(kernel: Kernel, console: Console, session: PromptSession | None) -> None:
+async def run_shell(kernel: Kernel, console: Console, session: PromptSession | None,
+                    args: argparse.Namespace) -> None:
     try:
         await kernel.boot()
+        await check_model(kernel, args)
         paused = [p.pid for p in await kernel.storage.list_processes() if p.status.value == "WAITING_HUMAN"]
         if paused:
             console.print("Waiting for input on PID " + ", ".join(map(str, paused)) + "  |  show PID")
@@ -161,7 +164,7 @@ async def start(args: argparse.Namespace) -> None:
             mode = kernel.llm_driver.config.model
         console.print(f"MiniAgentOS   |   {mode}   |   {args.db}   |   help for commands",
                       style="bold cyan", markup=False)
-        await run_shell(kernel, console, session)
+        await run_shell(kernel, console, session, args)
     finally:
         await close_driver(kernel)
 
@@ -176,5 +179,7 @@ def main() -> None:
         asyncio.run(start(args))
     except KeyboardInterrupt:
         pass
+    except DatabaseLockedError as exc:
+        parser.error(str(exc))
     except (OSError, ValueError) as exc:
         parser.error(f"{type(exc).__name__} - check database path, workspace and model settings")

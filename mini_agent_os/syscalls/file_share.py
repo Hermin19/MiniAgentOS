@@ -84,11 +84,13 @@ def register_file_share(gateway: SyscallGateway, files: FileSandbox, storage: St
         return Event("FILE_IMPORTED", f"grant_id={output['grant_id']} bytes_copied={output['bytes_copied']}")
 
     gateway.register(SyscallSpec("sys_share_file", ShareArgs, PermissionLevel.L1, share,
-                                 "database", "Grant another PID read access to one of your files."))
+                                 "database", "Grant another PID read access to one of your files.",
+                                 requires=("file_share", "fs_read")))
     gateway.register(SyscallSpec("sys_list_shared_files", SyscallArgs, PermissionLevel.L0, listing,
-                                 "database", "List grants received from other processes."))
+                                 "database", "List grants received from other processes.", requires=("file_share",)))
     gateway.register(SyscallSpec("sys_read_shared_file", GrantArgs, PermissionLevel.L0, access,
-                                 description="Read a bounded UTF-8 preview of a granted file.", audit=read_event))
+                                 description="Read a bounded UTF-8 preview of a granted file.", audit=read_event,
+                                 requires=("file_share", "fs_read")))
     gateway.register(SyscallSpec("sys_import_shared_file", ImportArgs, PermissionLevel.L1, access,
                                  description="Copy granted bytes to your workspace without returning file contents.",
-                                 audit=import_event))
+                                 audit=import_event, requires=("file_share", "fs_write")))

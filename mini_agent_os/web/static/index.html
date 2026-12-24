@@ -20,6 +20,7 @@
   </header>
   <main>
     <div id="notice" role="alert" hidden></div>
+    <p id="model-connectivity" role="status" hidden></p>
     <section class="metrics" aria-label="System overview">
       <article class="blue">
         <div><h3>Active processes</h3><strong id="active">–</strong><small id="running"></small></div>
@@ -106,6 +107,17 @@
           <label>Max steps<input name="max_steps" type="number" min="0" value="20" required></label>
         </div>
         <p id="mode-note"></p>
+        <details class="permissions">
+          <summary>Process permissions</summary>
+          <div>
+            <label><input type="checkbox" name="allow-fs_read" checked> Read files</label>
+            <label><input type="checkbox" name="allow-fs_write" checked> Write files</label>
+            <label><input type="checkbox" name="allow-exec_python" checked> Execute Python</label>
+            <label><input type="checkbox" name="allow-spawn" checked> Spawn processes</label>
+            <label><input type="checkbox" name="allow-ipc" checked> Use IPC</label>
+            <label><input type="checkbox" name="allow-file_share" checked> Share files</label>
+          </div>
+        </details>
         <div role="alert" class="error"></div>
       </div>
       <footer><button type="button" data-close>Cancel</button><button type="submit" class="primary">Submit Task</button></footer>

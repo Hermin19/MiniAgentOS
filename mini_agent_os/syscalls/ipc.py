@@ -3,7 +3,7 @@ import json
 
 from pydantic import Field, field_validator
 
-from mini_agent_os.kernel.acb import ACB
+from mini_agent_os.kernel.acb import ACB, Capability, ProcessPermissions
 from mini_agent_os.kernel.ports import Event
 from mini_agent_os.kernel.syscall import CallContext, PermissionLevel, SyscallArgs, SyscallGateway, SyscallSpec
 
@@ -13,6 +13,7 @@ class SpawnArgs(SyscallArgs):
     priority: int | None = Field(default=None, ge=0, lt=2**63)
     token_budget: int | None = Field(default=None, ge=1, lt=2**63)
     max_steps: int | None = Field(default=None, ge=1, lt=2**63)
+    permissions: dict[Capability, bool] | None = None
 
 
 class SendArgs(SyscallArgs):
@@ -31,8 +32,17 @@ class ReadArgs(SyscallArgs):
     limit: int = Field(default=10, ge=1, le=50)
 
 
+def spawn_permission_error(permissions: ProcessPermissions, args: SpawnArgs) -> str | None:
+    try:
+        permissions.for_child(args.permissions)
+    except PermissionError:
+        return "PRIVILEGE_ESCALATION_DENIED"
+    return None
+
+
 async def spawn(ctx: CallContext, args: SpawnArgs) -> dict:
     parent, config = ctx.caller, ctx.config
+    permissions = parent.permissions.for_child(args.permissions)
     depth, count = await ctx.tx.spawn_limits(parent.pid)
     policy = config.ipc
     if depth >= policy.max_spawn_depth:
@@ -46,6 +56,7 @@ async def spawn(ctx: CallContext, args: SpawnArgs) -> dict:
             return {"ok": False, "error": "QUOTA_EXCEEDED"}
     requested = args.token_budget or policy.default_child_budget or config.default_token_budget
     child = ACB(pid=0, parent_pid=parent.pid, goal=args.goal, ready_since=ctx.now,
+                permissions=permissions,
                 priority=parent.priority if args.priority is None else args.priority,
                 token_budget=min(requested, remaining), max_steps=args.max_steps or config.default_max_steps)
     ctx.child_events = (Event("SUBMIT", f"parent_pid={parent.pid}"),)
@@ -81,4 +92,7 @@ def register_ipc(gateway: SyscallGateway) -> None:
         ("sys_send_msg", SendArgs, PermissionLevel.L1, send_msg, "Send up to 8192 UTF-8 bytes to another PID."),
         ("sys_read_msg", ReadArgs, PermissionLevel.L0, read_msg, "Consume the oldest unread messages in your inbox."),
     ):
-        gateway.register(SyscallSpec(name, model, level, handler, "database", description))
+        spawning = name == "sys_spawn"
+        gateway.register(SyscallSpec(name, model, level, handler, "database", description,
+                                     requires=("spawn",) if spawning else ("ipc",),
+                                     authorize_args=spawn_permission_error if spawning else None))

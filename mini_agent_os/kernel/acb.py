@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Literal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -50,6 +51,28 @@ class SyscallRequest(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
 
 
+Capability = Literal["fs_read", "fs_write", "exec_python", "spawn", "ipc", "file_share"]
+
+
+class ProcessPermissions(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    fs_read: bool = True
+    fs_write: bool = True
+    exec_python: bool = True
+    spawn: bool = True
+    ipc: bool = True
+    file_share: bool = True
+
+    def for_child(self, requested: dict[Capability, bool] | None) -> "ProcessPermissions":
+        inherited = self.model_dump()
+        overrides = requested or {}
+        if any(enabled and not inherited[name] for name, enabled in overrides.items()):
+            raise PermissionError("PRIVILEGE_ESCALATION_DENIED")
+        return ProcessPermissions(**{name: allowed and overrides.get(name, True)
+                                     for name, allowed in inherited.items()})
+
+
 class ACB(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -61,6 +84,7 @@ class ACB(BaseModel):
     wait_until: float | None = Field(default=None, allow_inf_nan=False)
     wait_children_json: str | None = None
     pause_requested: bool = False
+    permissions: ProcessPermissions = Field(default_factory=ProcessPermissions)
     goal: str = Field(min_length=1, strict=True)
     status: ProcessStatus = S.READY
     priority: int = Field(default=5, ge=0, strict=True)

@@ -7,10 +7,10 @@ from collections.abc import Awaitable, Callable
 
 from mini_agent_os.config import KernelConfig
 from mini_agent_os.kernel.acb import (
-    ACB, InvalidStateTransitionError, ProcessStatus as S, SyscallRequest, TERMINAL, WAITING, utc_now,
+    ACB, InvalidStateTransitionError, ProcessPermissions, ProcessStatus as S, SyscallRequest, TERMINAL, WAITING, utc_now,
 )
 from mini_agent_os.kernel.memory import MemoryManager
-from mini_agent_os.kernel.ports import BaseLLMDriver, BaseSummarizer, Event, LLMResponse, StoragePort, TransactionPort
+from mini_agent_os.kernel.ports import BaseLLMDriver, BaseSummarizer, Event, LLMNetworkError, LLMResponse, StoragePort, TransactionPort
 from mini_agent_os.kernel.scheduler import Scheduler, quota_error
 from mini_agent_os.kernel.syscall import CallContext, PreparedCall, SyscallGateway, SyscallValidationError
 from mini_agent_os.kernel.waits import evaluate
@@ -159,31 +159,37 @@ class Kernel:
             if self._booted:
                 return
             await self.storage.open()
-            self.scheduler = Scheduler(self.config.scheduler, self.clock)
-            rows = await self.storage.list_processes()
-            for acb in rows:
-                self._last_dispatch = max(self._last_dispatch, acb.last_run_at)
-                self.scheduler.track(acb)
-                if acb.status in {S.RUNNING, S.WAITING_IO}:
-                    recovered = []
-                    if acb.status == S.WAITING_IO:
-                        recovered.append(observation({
-                            "ok": False, "error": "IO_INTERRUPTED", "outcome_uncertain": True,
-                            "message": "Previous syscall execution was interrupted by kernel restart; verify workspace state before retrying.",
-                        }))
-                    note = "IO_INTERRUPTED - verify workspace" if recovered else "Retry interrupted inference"
-                    await self._save(acb, acb.transition(S.READY, pending_syscall_json=None),
-                                     Event("RECOVERED", note), messages=recovered)
-                elif acb.status in WAITING:
-                    batch: Batch = []
-                    async with self.storage.transaction() as tx:
-                        await self._check_wait(tx, batch, acb)
-                    self._publish_batch(batch)
+            try:
+                await self._recover()
+            except BaseException:
+                await self.storage.close()
+                raise
             self._stopping = False
             self._closing = False
             self._io_failures.clear()
             self._booted = True
             self._wake.set()
+
+    async def _recover(self) -> None:
+        self.scheduler = Scheduler(self.config.scheduler, self.clock)
+        for acb in await self.storage.list_processes():
+            self._last_dispatch = max(self._last_dispatch, acb.last_run_at)
+            self.scheduler.track(acb)
+            if acb.status in {S.RUNNING, S.WAITING_IO}:
+                recovered = []
+                if acb.status == S.WAITING_IO:
+                    recovered.append(observation({
+                        "ok": False, "error": "IO_INTERRUPTED", "outcome_uncertain": True,
+                        "message": "Previous syscall execution was interrupted by kernel restart; verify workspace state before retrying.",
+                    }))
+                note = "IO_INTERRUPTED - verify workspace" if recovered else "Retry interrupted inference"
+                await self._save(acb, acb.transition(S.READY, pending_syscall_json=None),
+                                 Event("RECOVERED", note), messages=recovered)
+            elif acb.status in WAITING:
+                batch: Batch = []
+                async with self.storage.transaction() as tx:
+                    await self._check_wait(tx, batch, acb)
+                self._publish_batch(batch)
 
     def _require_boot(self) -> None:
         if not self._booted or self._closing:
@@ -192,11 +198,13 @@ class Kernel:
     async def submit(
         self, goal: str, priority: int | None = None,
         token_budget: int | None = None, max_steps: int | None = None,
+        *, permissions: ProcessPermissions | dict[str, bool] | None = None,
     ) -> int:
         async with self._control_lock:
             self._require_boot()
             acb = ACB(
                 pid=0, goal=goal, ready_since=self.clock(),
+                permissions=ProcessPermissions() if permissions is None else ProcessPermissions.model_validate(permissions),
                 priority=self.config.default_priority if priority is None else priority,
                 token_budget=self.config.default_token_budget if token_budget is None else token_budget,
                 max_steps=self.config.default_max_steps if max_steps is None else max_steps,
@@ -292,6 +300,8 @@ class Kernel:
             call = self._pending_call(acb)
             if call.spec.kind == "human":
                 raise InvalidStateTransitionError("Human questions require resume_human")
+            if self.gateway.permission_error(acb.permissions, call):
+                raise InvalidStateTransitionError("Process lacks permission for the pending syscall")
             acb = await self._save(acb, acb.transition(S.WAITING_IO), Event("APPROVED", call.spec.name))
             task = self._launch_io(acb, call, approved=True)
         # Execution remains owned by the kernel if the approving UI is cancelled.
@@ -374,8 +384,17 @@ class Kernel:
         if event:
             self._publish(acb, (event,))
         context = await self.memory_manager.context(acb)
+
+        async def emit(event: Event) -> None:
+            async with self._control_lock:
+                current = await self.storage.get_process(acb.pid)
+                if current.status != S.RUNNING:
+                    raise asyncio.CancelledError
+                await self._save(current, current, event)
+
         response = await asyncio.wait_for(
-            self.llm_driver.step(context, self.gateway.available_syscalls()), self.config.llm_timeout_seconds
+            self.llm_driver.step_with_events(context, self.gateway.available_syscalls(acb.permissions), emit),
+            self.config.llm_timeout_seconds,
         )
         return LLMResponse.model_validate(response)
 
@@ -407,6 +426,7 @@ class Kernel:
                 self._inference[pid] = task
 
             failure = None
+            diagnostic = None
             try:
                 response = await task
             except asyncio.CancelledError:
@@ -416,6 +436,9 @@ class Kernel:
                 if current.status == S.KILLED:
                     return current
                 raise
+            except LLMNetworkError as exc:
+                diagnostic = exc.diagnostic
+                failure = f"LLM_ERROR:{diagnostic.category}"
             except Exception as exc:
                 failure = ("LLM_TIMEOUT" if isinstance(exc, asyncio.TimeoutError)
                            else f"LLM_ERROR:{type(exc).__name__}")
@@ -427,8 +450,10 @@ class Kernel:
                 if current.status != S.RUNNING:
                     return current  # A late result may race with kill().
                 if failure:
+                    event = (Event("ERROR", f"{failure} — {diagnostic.sanitized_message}", diagnostic.model_dump_json())
+                             if diagnostic else Event("ERROR", failure))
                     return await self._save(current, current.transition(S.KILLED, error_reason=failure),
-                                            Event("ERROR", failure))
+                                            event)
                 return await self._finish_step(current, response)
 
     async def _finish_step(self, acb: ACB, response: LLMResponse) -> ACB:
@@ -473,6 +498,15 @@ class Kernel:
             events.append(Event("ERROR", error))
             messages.append(observation({"ok": False, "error": error,
                                          "message": "Return one valid syscall JSON using the registered argument schema."}))
+        denial = self.gateway.permission_error(acb.permissions, call) if call else None
+        if denial:
+            name = call.spec.name
+            missing = denial.get("missing")
+            summary = f"{name} requires {', '.join(missing)}" if missing else f"{name} {denial['error']}"
+            details = {"syscall": name, **denial}
+            events.append(Event("PERMISSION_DENIED", summary, json.dumps(details)))
+            messages.append(observation({"ok": False, **details}))
+            call = None
         if exhausted or used >= acb.token_budget:
             after = acb.transition(S.KILLED, **changes, error_reason="QUOTA_EXCEEDED")
         elif call is not None and call.spec.kind == "exit":

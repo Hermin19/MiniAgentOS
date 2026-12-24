@@ -1,16 +1,21 @@
+import asyncio
 import copy
 import json
 import logging
-from typing import Any
+import time
+from typing import Any, Awaitable, Callable
 
-from openai import AsyncOpenAI
+import httpx
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from pydantic import ValidationError
 
 from mini_agent_os.config import LLMConfig
+from mini_agent_os.drivers.llm_network import diagnose, network_route
 from mini_agent_os.kernel.acb import SyscallRequest
-from mini_agent_os.kernel.ports import BaseLLMDriver, LLMResponse
+from mini_agent_os.kernel.ports import BaseLLMDriver, ConnectivityReport, Event, LLMNetworkError, LLMResponse
 
 logger = logging.getLogger(__name__)
+NETWORK_ERRORS = (APIConnectionError, APIStatusError, httpx.TransportError, asyncio.TimeoutError, TimeoutError)
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
@@ -44,6 +49,9 @@ def strict_response_schema(syscalls: list[dict]) -> dict:
         if isinstance(node, dict):
             node.pop("default", None)
             if node.get("type") == "object":
+                keys = node.pop("propertyNames", {}).get("enum")
+                if keys and isinstance(node.get("additionalProperties"), dict):
+                    node["properties"] = {key: copy.deepcopy(node["additionalProperties"]) for key in keys}
                 node["additionalProperties"] = False
                 node["required"] = list(node.get("properties", {}))
             for child in node.values():
@@ -69,9 +77,14 @@ class OpenAICompatibleDriver(BaseLLMDriver):
     def __init__(self, config: LLMConfig, *, client: Any = None) -> None:
         self.config = config
         self._owns_client = client is None
+        self.endpoint, self.proxy_used = network_route(config)
         self.client = client if client is not None else AsyncOpenAI(
             base_url=config.base_url, api_key=config.api_key.get_secret_value(),
             timeout=config.timeout_sec, max_retries=0,
+            http_client=httpx.AsyncClient(
+                proxy=config.proxy_url.get_secret_value() if config.proxy_url else None,
+                trust_env=config.trust_env, timeout=config.timeout_sec,
+            ),
         )
 
     async def close(self) -> None:
@@ -79,6 +92,43 @@ class OpenAICompatibleDriver(BaseLLMDriver):
             await self.client.close()
 
     async def step(self, messages: list[dict], available_syscalls: list[dict]) -> LLMResponse:
+        return await self.step_with_events(messages, available_syscalls, self._log_event)
+
+    @staticmethod
+    async def _log_event(event: Event) -> None:
+        logger.info("%s %s", event.event_type, event.summary)
+
+    async def check_connectivity(self) -> ConnectivityReport:
+        started = time.perf_counter()
+        timeout = min(5.0, self.config.timeout_sec)
+        try:
+            await asyncio.wait_for(self.client.models.list(timeout=timeout), timeout=timeout)
+        except NETWORK_ERRORS as exc:
+            diagnostic, _ = diagnose(exc, self.endpoint, self.proxy_used)
+            return ConnectivityReport(ok=False, latency_ms=(time.perf_counter() - started) * 1000,
+                                      **diagnostic.model_dump())
+        return ConnectivityReport(ok=True, latency_ms=(time.perf_counter() - started) * 1000,
+                                  sanitized_message="Model endpoint is reachable.",
+                                  endpoint=self.endpoint, proxy_used=self.proxy_used)
+
+    async def _completion(self, kwargs: dict, emit: Callable[[Event], Awaitable[None]]):
+        for attempt in range(1, self.config.max_retries + 2):
+            try:
+                return await asyncio.wait_for(self.client.chat.completions.create(**kwargs),
+                                              timeout=self.config.timeout_sec)
+            except NETWORK_ERRORS as exc:
+                diagnostic, retry = diagnose(exc, self.endpoint, self.proxy_used)
+                if not retry or attempt > self.config.max_retries:
+                    raise LLMNetworkError(diagnostic) from None
+                delay = self.config.retry_delay(attempt)
+                detail = dict(diagnostic.model_dump(), failed_attempt=attempt, next_attempt=attempt + 1,
+                              delay_sec=delay)
+                await emit(Event("LLM_RETRY", f"{diagnostic.category}: retry {attempt} in {delay:g}s",
+                                 json.dumps(detail)))
+                await asyncio.sleep(delay)
+
+    async def step_with_events(self, messages: list[dict], available_syscalls: list[dict],
+                               emit: Callable[[Event], Awaitable[None]]) -> LLMResponse:
         instruction = (
             'Return exactly one JSON object: {"thought":"", "syscall":"name", "args":{}}. '
             "Use only the registered syscalls and obey their argument schemas. "
@@ -98,7 +148,7 @@ class OpenAICompatibleDriver(BaseLLMDriver):
             kwargs["response_format"] = {"type": "json_schema", "json_schema": {
                 "name": "agent_syscall", "strict": True, "schema": strict_response_schema(available_syscalls),
             }}
-        response = await self.client.chat.completions.create(**kwargs)
+        response = await self._completion(kwargs, emit)
         content = response.choices[0].message.content if response.choices else ""
         content = content if isinstance(content, str) else ""
         usage = getattr(response, "usage", None)

@@ -15,7 +15,7 @@ COLORS = {
     S.PAUSED: "yellow", S.SLEEPING: "bright_blue", S.WAITING_CHILD: "magenta", S.WAITING_MSG: "bright_cyan",
 }
 HELP = """MiniAgentOS   |   commands
-  submit "goal" [--priority N] [--budget N] [--max-steps N]
+  submit "goal" [--priority N] [--budget N] [--max-steps N] [--deny CAPABILITY]
   ps [--active]          List processes
   top                    Live status, Ctrl+C to return
   show PID               Full process and pending request

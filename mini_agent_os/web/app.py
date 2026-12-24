@@ -11,8 +11,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from mini_agent_os.kernel.acb import ACB, InvalidStateTransitionError, ProcessStatus as S
+from mini_agent_os.kernel.acb import ACB, InvalidStateTransitionError, ProcessPermissions, ProcessStatus as S
 from mini_agent_os.kernel.core import Kernel
+from mini_agent_os.kernel.ports import ConnectivityReport
 from mini_agent_os.runtime import close_driver, runtime_mode
 
 STATIC = Path(__file__).with_name("static")
@@ -29,6 +30,7 @@ class Submit(Input):
     priority: int = Field(default=5, ge=0, lt=2**63)
     token_budget: int = Field(default=5000, ge=0, lt=2**63)
     max_steps: int = Field(default=20, ge=0, lt=2**63)
+    permissions: ProcessPermissions = Field(default_factory=ProcessPermissions)
 
 
 class Reject(Input):
@@ -75,7 +77,8 @@ async def same_origin(request: Request) -> None:
         raise HTTPException(403, "Cross-origin control requests are disabled")
 
 
-def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> FastAPI:
+def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces",
+               connectivity: ConnectivityReport | None = None, close_on_shutdown: bool = True) -> FastAPI:
     actions = asyncio.Lock()
 
     @asynccontextmanager
@@ -90,10 +93,11 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
                 kernel.stop()
                 await runner
         finally:
-            try:
-                await kernel.close()
-            finally:
-                await close_driver(kernel)
+            if close_on_shutdown:
+                try:
+                    await kernel.close()
+                finally:
+                    await close_driver(kernel)
 
     app = FastAPI(lifespan=lifespan, dependencies=[Depends(same_origin)],
                   docs_url=None, redoc_url=None, openapi_url=None)
@@ -128,6 +132,7 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
             "total_tokens": sum(p.token_used for p in rows),
             "max_concurrent_llm": kernel.config.scheduler.max_concurrent_llm,
             "shared_tree_budget": kernel.config.scheduler.shared_tree_budget,
+            "connectivity": connectivity.model_dump() if connectivity else None,
             "running": not app.state.runner.done(),
         }
 

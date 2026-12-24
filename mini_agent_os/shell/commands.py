@@ -6,6 +6,7 @@ from io import StringIO
 from rich.console import Console, RenderableType
 from rich.text import Text
 
+from mini_agent_os.kernel.acb import ProcessPermissions
 from mini_agent_os.kernel.core import Kernel
 from mini_agent_os.shell import render
 
@@ -60,6 +61,7 @@ def command_parser() -> Parser:
     submit.add_argument("--priority", type=number)
     submit.add_argument("--budget", type=number)
     submit.add_argument("--max-steps", type=number)
+    submit.add_argument("--deny", choices=tuple(ProcessPermissions.model_fields), action="append", default=[])
     commands.add_parser("ps").add_argument("--active", action="store_true")
     for name in ("show", "approve", "reject", "reply", "kill", "pause", "resume", "kill-tree", "logs"):
         cmd = commands.add_parser(name)
@@ -117,7 +119,7 @@ class ShellController:
             if not goal.strip():
                 raise ValueError("submit requires a goal")
             pid = await kernel.submit(goal, priority=args.priority, token_budget=args.budget,
-                                      max_steps=args.max_steps)
+                                      max_steps=args.max_steps, permissions=dict.fromkeys(args.deny, False))
             return Text(f"Submitted PID {pid}", style="green")
         if cmd == "ps":
             return render.processes(await kernel.storage.list_processes(), active=args.active)

@@ -6,7 +6,8 @@ from typing import AsyncIterator
 
 import aiosqlite
 
-from mini_agent_os.kernel.acb import ACB, utc_now
+from mini_agent_os.drivers.db_lock import DatabaseLock, DatabaseLockedError
+from mini_agent_os.kernel.acb import ACB, ProcessPermissions, utc_now
 from mini_agent_os.kernel.memory import estimate_tokens
 from mini_agent_os.kernel.ports import Event
 
@@ -40,6 +41,7 @@ EXTRA_COLUMNS = {
     "wait_children_json": "TEXT",
     "ready_since": "REAL NOT NULL DEFAULT 0",
     "pause_requested": "INTEGER NOT NULL DEFAULT 0",
+    "permissions_json": "TEXT NOT NULL DEFAULT '{}'",
 }
 
 SCHEMA = """
@@ -168,15 +170,30 @@ class SQLiteStorage:
         self.path = str(path)
         self._connection: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._db_lock: DatabaseLock | None = None
 
     async def open(self) -> None:
         async with self._lock:
             if self._connection is not None:
                 return
-            if self.path != ":memory:":
-                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-            conn = await aiosqlite.connect(self.path)
+            db_path = self.path
+            lock = None
+            conn = None
             try:
+                if db_path != ":memory:":
+                    resolved = Path(db_path).resolve()
+                    resolved.parent.mkdir(parents=True, exist_ok=True)
+                    db_path = str(resolved)
+                    lock = DatabaseLock(resolved)
+                    lock.acquire()
+                # Resolve connection creation before dropping the sidecar lock,
+                # even if startup is cancelled while SQLite's worker opens it.
+                opening = asyncio.ensure_future(aiosqlite.connect(db_path))
+                try:
+                    conn = await asyncio.shield(opening)
+                except asyncio.CancelledError:
+                    conn = await opening
+                    raise
                 conn.row_factory = aiosqlite.Row
                 for pragma in (
                     "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL",
@@ -193,9 +210,15 @@ class SQLiteStorage:
                 )
                 await conn.commit()
             except BaseException:
-                await conn.close()
+                try:
+                    if conn is not None:
+                        await conn.close()
+                finally:
+                    if lock is not None:
+                        lock.close()
                 raise
             self._connection = conn
+            self._db_lock = lock
 
     def _db(self) -> aiosqlite.Connection:
         if self._connection is None:
@@ -205,8 +228,13 @@ class SQLiteStorage:
     async def close(self) -> None:
         async with self._lock:
             if self._connection is not None:
-                await self._connection.close()
-                self._connection = None
+                try:
+                    await self._connection.close()
+                finally:
+                    self._connection = None
+                    if self._db_lock is not None:
+                        self._db_lock.close()
+                        self._db_lock = None
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator["SQLiteTransaction"]:
@@ -291,12 +319,23 @@ class SQLiteStorage:
                 row = await cursor.fetchone()
         if row is None:
             raise KeyError(f"Unknown PID {pid}")
-        return ACB.model_validate(dict(row))
+        return _decode_process(dict(row))
 
     async def list_processes(self) -> list[ACB]:
         async with self._lock:
             rows = await _rows(self._db(), "SELECT * FROM processes ORDER BY pid")
-        return [ACB.model_validate(row) for row in rows]
+        return [_decode_process(row) for row in rows]
+
+
+def _decode_process(row: dict) -> ACB:
+    data = dict(row)
+    data["permissions"] = ProcessPermissions.model_validate_json(data.pop("permissions_json"))
+    return ACB.model_validate(data)
+
+
+def _encode_process(acb: ACB) -> dict:
+    return dict(acb.model_dump(mode="json", exclude={"pid", "permissions"}),
+                permissions_json=acb.permissions.model_dump_json())
 
 
 async def _rows(conn: aiosqlite.Connection, sql: str, *params) -> list[dict]:
@@ -320,7 +359,7 @@ class SQLiteTransaction:
         self.conn = conn
 
     async def create_process(self, acb: ACB, *, events: tuple[Event, ...] = ()) -> ACB:
-        data = acb.model_dump(mode="json", exclude={"pid"})
+        data = _encode_process(acb)
         columns = ", ".join(data)
         placeholders = ", ".join("?" for _ in data)
         async with self.conn.execute(
@@ -336,7 +375,7 @@ class SQLiteTransaction:
 
     async def checkpoint(self, acb: ACB, messages: list[dict] | None = None,
                          *, events: tuple[Event, ...] = ()) -> None:
-        data = acb.model_dump(mode="json", exclude={"pid"})
+        data = _encode_process(acb)
         assignments = ", ".join(f"{key} = ?" for key in data)
         async with self.conn.execute(
             f"UPDATE processes SET {assignments} WHERE pid = ?", (*data.values(), acb.pid)
@@ -370,7 +409,7 @@ class SQLiteTransaction:
         rows = await _rows(self.conn, "SELECT * FROM processes WHERE pid=?", pid)
         if not rows:
             raise KeyError(f"Unknown PID {pid}")
-        return ACB.model_validate(rows[0])
+        return _decode_process(rows[0])
 
     async def descendants(self, pid: int) -> list[ACB]:
         rows = await _rows(self.conn, """
@@ -380,7 +419,7 @@ class SQLiteTransaction:
             )
             SELECT p.* FROM processes p JOIN tree t ON p.pid=t.pid ORDER BY t.depth,p.pid
         """, pid)
-        return [ACB.model_validate(row) for row in rows]
+        return [_decode_process(row) for row in rows]
 
     async def tree_remaining(self, root_pid: int) -> int:
         rows = await _rows(self.conn, """

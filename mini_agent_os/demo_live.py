@@ -6,23 +6,25 @@ from pathlib import Path
 
 from mini_agent_os.config import KernelConfig, LLMConfig, PermissionPolicy, SandboxConfig
 from mini_agent_os.drivers.openai_llm import OpenAICompatibleDriver
-from mini_agent_os.drivers.storage import SQLiteStorage
+from mini_agent_os.drivers.storage import DatabaseLockedError, SQLiteStorage
 from mini_agent_os.kernel.core import Kernel
 from mini_agent_os.kernel.syscall import SyscallGateway
 from mini_agent_os.syscalls.fs import FileSandbox
 from mini_agent_os.syscalls.registry import register_tools
 
 
+LLM_ENV_FIELDS = {"LLM_" + name.upper(): name for name in LLMConfig.model_fields}
+
+
 def load_env_file(path: Path) -> None:
     """Minimal explicit dotenv reader; no shell expansion and no secret output."""
-    allowed = {"LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "LLM_JSON_MODE"}
     for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         name, separator, value = line.partition("=")
         name, value = name.strip(), value.strip()
-        if separator and name in allowed:
+        if separator and name in LLM_ENV_FIELDS:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             os.environ.setdefault(name, value)
@@ -34,8 +36,10 @@ def live_config(env_file: Path | None) -> LLMConfig:
     missing = [name for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL") if not os.getenv(name)]
     if missing:
         raise SystemExit("Set required environment variables: " + ", ".join(missing))
-    return LLMConfig(base_url=os.environ["LLM_BASE_URL"], api_key=os.environ["LLM_API_KEY"],
-                     model=os.environ["LLM_MODEL"], json_mode=os.getenv("LLM_JSON_MODE", "json_object"))
+    values = {field: os.environ[name] for name, field in LLM_ENV_FIELDS.items() if os.getenv(name)}
+    if "max_tokens" in values:
+        values["max_tokens"] = int(values["max_tokens"])
+    return LLMConfig.model_validate(values)
 
 
 async def run_demo(args: argparse.Namespace) -> None:
@@ -46,7 +50,7 @@ async def run_demo(args: argparse.Namespace) -> None:
     register_tools(gateway, files, storage)
     driver = OpenAICompatibleDriver(llm_config)
     kernel = Kernel(storage, driver,
-                    KernelConfig(llm_timeout_seconds=llm_config.timeout_sec + 5), gateway=gateway)
+                    KernelConfig(llm_timeout_seconds=llm_config.step_timeout_sec), gateway=gateway)
     try:
         await kernel.boot()
         pid = await kernel.submit(args.goal, max_steps=8, token_budget=20000)
@@ -80,6 +84,8 @@ def main() -> None:
         asyncio.run(run_demo(args))
     except KeyboardInterrupt:
         print("Interrupted; persistent state can be recovered with Kernel.boot().")
+    except DatabaseLockedError as exc:
+        raise SystemExit(str(exc)) from None
     except Exception as exc:
         # SDK exceptions may contain request data; never dump them with credentials.
         raise SystemExit(f"Live demo failed ({type(exc).__name__}); check endpoint, model, network and credentials.") from None

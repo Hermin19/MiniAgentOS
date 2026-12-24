@@ -292,4 +292,5 @@ class FileSandbox:
             ("sys_edit_file", EditArgs, PermissionLevel.L1, self.edit),
             ("sys_apply_patch", PatchArgs, PermissionLevel.L1, self.edit),
         ]:
-            gateway.register(SyscallSpec(name, model, level, handler))
+            gateway.register(SyscallSpec(name, model, level, handler,
+                                         requires=("fs_read",) if level == PermissionLevel.L0 else ("fs_write",)))
