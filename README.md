@@ -4,16 +4,33 @@
 
 ## 安装与验收
 
-在项目根目录使用 PowerShell：
+首次安装时，在项目根目录使用 PowerShell：
 
 ```powershell
-python -m venv .venv
+if (-not (Test-Path .\.venv\Scripts\python.exe)) {
+    py -3.10 -m venv .venv
+}
 .\.venv\Scripts\python.exe -m pip install -e ".[test]"
+```
+
+已经安装好依赖后，日常运行只需要：
+
+```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m mini_agent_os.demo
 ```
 
 无需激活虚拟环境。测试使用临时目录，演示也使用临时磁盘数据库，结束后自动清理。演示展示三个进程轮转、预算超限、人工挂起，以及新内核接续人工回复。
+
+### 常见安装问题
+
+- **重建 `.venv` 时 `Permission denied: ...python.exe`**：终端提示符带 `(.venv)` 时，`python` 通常就是该环境里的解释器，不能在它正在运行时覆盖自身。现有环境能通过测试就不需要重建。确实需要重建时，先退出虚拟环境并停止使用它的 PyCharm 运行/调试进程，再从基础 Python 创建环境。
+- **`ProxyError: Cannot connect to proxy`，随后报找不到 `setuptools>=68`**：首先是代理连接失败，pip 没有成功查询包索引，不能据此判断版本不存在。检查出错终端、PyCharm 和系统的代理配置，恢复代理服务或按实际网络条件取消失效代理，再重试安装。不要为此降低构建依赖版本。
+- **安装失败但测试通过**：之前安装的项目及依赖仍然可用；说明当前运行环境通过了验收，不代表刚才的安装成功。可用 `.\.venv\Scripts\python.exe -m pip check` 检查已安装依赖是否兼容。`pip install -e` 默认还会在隔离环境安装构建依赖，因此已有运行依赖并不能保证重新安装时无需联网。
+
+### 凭据与仓库
+
+后续提交只推送 GitHub 的 `origin`，不再同步 Gitee。模型 API Key 仅保存在本地环境变量或被 Git 忽略的 `.env` 文件中；不写入源码、README 或测试。当前 WO01 使用 MockLLM，尚未加载 `.env` 或调用真实模型；真实模型驱动在 WO02 接入。
 
 ## 目录
 
