@@ -28,14 +28,18 @@ def load_env_file(path: Path) -> None:
             os.environ.setdefault(name, value)
 
 
-async def run_demo(args: argparse.Namespace) -> None:
-    if args.env_file:
-        load_env_file(args.env_file)
+def live_config(env_file: Path | None) -> LLMConfig:
+    if env_file:
+        load_env_file(env_file)
     missing = [name for name in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL") if not os.getenv(name)]
     if missing:
         raise SystemExit("Set required environment variables: " + ", ".join(missing))
-    llm_config = LLMConfig(base_url=os.environ["LLM_BASE_URL"], api_key=os.environ["LLM_API_KEY"],
-                           model=os.environ["LLM_MODEL"], json_mode=os.getenv("LLM_JSON_MODE", "json_object"))
+    return LLMConfig(base_url=os.environ["LLM_BASE_URL"], api_key=os.environ["LLM_API_KEY"],
+                     model=os.environ["LLM_MODEL"], json_mode=os.getenv("LLM_JSON_MODE", "json_object"))
+
+
+async def run_demo(args: argparse.Namespace) -> None:
+    llm_config = live_config(args.env_file)
     gateway = SyscallGateway(PermissionPolicy(require_l1_approval=args.approve_writes))
     files = FileSandbox(SandboxConfig(workspace_root=args.workspace))
     files.register(gateway)

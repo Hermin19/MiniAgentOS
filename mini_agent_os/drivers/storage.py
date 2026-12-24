@@ -6,6 +6,7 @@ from typing import AsyncIterator
 import aiosqlite
 
 from mini_agent_os.kernel.acb import ACB
+from mini_agent_os.kernel.ports import Event
 
 
 SCHEMA = """
@@ -27,6 +28,15 @@ CREATE TABLE IF NOT EXISTS processes (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kernel_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pid INTEGER NOT NULL REFERENCES processes(pid),
+    event_type TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_pid_id ON kernel_events(pid, id);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pid INTEGER NOT NULL REFERENCES processes(pid),
@@ -127,7 +137,7 @@ class SQLiteStorage:
                 await conn.rollback()
                 raise
 
-    async def create_process(self, acb: ACB) -> ACB:
+    async def create_process(self, acb: ACB, *, events: tuple[Event, ...] = ()) -> ACB:
         data = acb.model_dump(mode="json", exclude={"pid"})
         columns = ", ".join(data)
         placeholders = ", ".join("?" for _ in data)
@@ -138,9 +148,11 @@ class SQLiteStorage:
                 pid = cursor.lastrowid
             created = ACB.model_validate({**acb.model_dump(), "pid": pid})
             await self._append_messages(conn, created, [{"role": "user", "content": acb.goal}])
+            await self._append_events(conn, created, events)
         return created
 
-    async def checkpoint(self, acb: ACB, messages: list[dict] | None = None) -> None:
+    async def checkpoint(self, acb: ACB, messages: list[dict] | None = None,
+                         *, events: tuple[Event, ...] = ()) -> None:
         data = acb.model_dump(mode="json", exclude={"pid"})
         assignments = ", ".join(f"{key} = ?" for key in data)
         async with self._transaction() as conn:
@@ -150,6 +162,26 @@ class SQLiteStorage:
                 if cursor.rowcount != 1:
                     raise KeyError(f"Unknown PID {acb.pid}")
             await self._append_messages(conn, acb, messages or [])
+            await self._append_events(conn, acb, events)
+
+    async def _append_events(self, conn: aiosqlite.Connection, acb: ACB, events: tuple[Event, ...]) -> None:
+        if events:
+            async with conn.executemany(
+                "INSERT INTO kernel_events(pid, event_type, summary, detail_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(acb.pid, *event, acb.updated_at) for event in events],
+            ):
+                pass
+
+    async def get_events(self, pid: int, limit: int = 50) -> list[dict]:
+        if limit <= 0:
+            raise ValueError("Event limit must be positive")
+        async with self._lock:
+            async with self._db().execute(
+                "SELECT * FROM kernel_events WHERE pid = ? ORDER BY id DESC LIMIT ?", (pid, limit)
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [dict(row) for row in reversed(rows)]
 
     async def _append_messages(self, conn: aiosqlite.Connection, acb: ACB, messages: list[dict]) -> None:
         for message in messages:

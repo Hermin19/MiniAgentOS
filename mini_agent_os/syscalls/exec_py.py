@@ -5,6 +5,7 @@ This is not a container: approved code still has the host user's OS permissions.
 import asyncio
 import codecs
 import os
+import subprocess
 import sys
 
 from pydantic import Field
@@ -70,11 +71,22 @@ class PythonSandbox:
 
     async def execute(self, pid: int, args: ExecArgs) -> dict:
         root = await asyncio.to_thread(self.files.workspace, pid)
-        proc = await asyncio.create_subprocess_exec(
+        # If kill arrives during process creation, obtain the handle first so
+        # the same tree cleanup runs even in the narrow startup window.
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(
             sys.executable, "-I", "-X", "utf8", "-u", "-c", args.code,
+            # Ctrl+C from the shell (including top) must not interrupt the tool.
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            start_new_session=os.name != "nt",
             cwd=str(root), env=minimal_environment(), stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+        ))
+        try:
+            proc = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            proc = await launch
+            await terminate_tree(proc)
+            raise
         stdout: list[str] = []
         stderr: list[str] = []
         readers = [asyncio.create_task(collect_output(proc.stdout, self.files.config.max_output_chars, stdout)),

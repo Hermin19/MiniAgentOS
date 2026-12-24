@@ -27,6 +27,12 @@ class Scheduler:
             heapq.heappush(self._heap, (acb.priority, acb.last_run_at, next(self._sequence), acb.pid))
             self._queued.add(acb.pid)
 
+    def discard(self, pid: int) -> None:
+        if pid in self._queued:
+            self._queued.remove(pid)
+            self._heap = [entry for entry in self._heap if entry[3] != pid]
+            heapq.heapify(self._heap)
+
     def pop(self) -> int | None:
         if not self._heap:
             return None

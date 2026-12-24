@@ -1,4 +1,4 @@
-# MiniAgentOS · Work Orders 01–02
+# MiniAgentOS · Work Orders 01–03
 
 面向课设的单机 Agent 微内核。当前实现进程状态机、协作式步长调度、SQLite 检查点、人工中断恢复、MockLLM、OpenAI 兼容驱动、权限网关及受控文件/子进程工具。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
 
@@ -22,6 +22,50 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 
 无需激活虚拟环境。测试使用临时目录，演示也使用临时磁盘数据库，结束后自动清理。演示展示三个进程轮转、预算超限、人工挂起，以及新内核接续人工回复。
 
+## WO03 管理终端
+
+从 WO02 升级时，先用现有虚拟环境重新运行上面的安装命令，安装 `prompt_toolkit` 和 `rich`。在 PowerShell 中启动离线终端。
+
+```powershell
+.\.venv\Scripts\python.exe -m mini_agent_os.shell --mock --db demo.db --workspace workspaces/demo
+```
+
+在新数据库上依次试用下面的命令。已有数据库请将示例中的 1 换成实际 PID。
+
+```text
+submit "演示审批与人工回复" --priority 3 --budget 5000 --max-steps 8
+top
+```
+
+当状态变为 `WAITING_HUMAN`，按 Ctrl+C 返回提示符。用 `show` 核对完整请求和 Python 源码，再决定是否批准。
+
+```text
+ps --active
+show 1
+approve 1
+```
+
+也可以用 `reject 1 "跳过执行"` 拒绝。Mock 脚本在两种情况下都会继续提问。等到提示需要回复时，输入以下命令。
+
+```text
+show 1
+reply 1 "课堂演示"
+```
+
+收到 `TERMINATED` 提醒后，用 `logs 1 --tail 50` 查看完整时间线，用 `show 1` 查看结果。输入 `help` 查看命令，`exit` 或 `quit` 停止调度并关闭数据库。可在审批前退出，使用同样的启动命令重新打开，检查挂起请求是否保留。
+
+真实模型模式使用本地配置。请给不同模型或演示实例分配独立的数据库和工作目录，重启同一实例时保持两者不变。
+
+```powershell
+.\.venv\Scripts\python.exe -m mini_agent_os.shell --env-file .env --db shell-live.db --workspace workspaces/shell-live
+```
+
+- 默认数据库为 `mini_agent_os.db`，工作目录为 `workspaces`。未指定 `--mock` 时从环境变量或显式传入的配置文件读取模型设置。启动会恢复并继续调度库中可运行的任务。
+- `top` 每 0.5 秒刷新。无光标控制能力的终端只打印变化的帧，重定向输入时只输出一次快照。查看面板时收到的通知在返回提示符后显示。
+- `approve PID` 将工具交给后台执行，期间可用 `kill PID` 强杀。Python API 的 `approve_syscall` 默认等待执行完毕，传入 `wait=False` 可立即返回。
+- `kill PID` 终止非终态任务，清空挂起指令并取消该 PID 的推理或工具任务。已发出的模型请求可能产生费用，已经开始的文件操作可能完成。内核丢弃迟到的结果，无法撤销已经发生的副作用。
+- `logs PID` 默认显示最近 20 条事件。存储层的 `get_events(pid, limit=50)` 按插入顺序返回最近的记录。事件和状态在同一事务提交，旧数据库首次打开时自动建表，不补写历史事件。`kernel.on_event(callback)` 接受同步或异步回调，返回解除订阅的函数。
+
 ### 常见安装问题
 
 - **重建 `.venv` 时 `Permission denied: ...python.exe`**：终端提示符带 `(.venv)` 时，`python` 通常就是该环境里的解释器，不能在它正在运行时覆盖自身。现有环境能通过测试就不需要重建。确实需要重建时，先退出虚拟环境并停止使用它的 PyCharm 运行/调试进程，再从基础 Python 创建环境。
@@ -30,7 +74,7 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 
 ### 凭据与仓库
 
-Coder 负责测试和本地 Git 提交，用户在 PyCharm 中推送到 GitHub 的 `origin`；Coder 不执行远程推送，也不再同步 Gitee。模型 API Key 仅保存在本地环境变量或被 Git 忽略的 `.env` 文件中；不写入源码、README 或测试。普通演示和测试使用 MockLLM；只有显式运行 `demo_live` 才会调用真实模型。
+Coder 负责测试和本地 Git 提交，用户在 PyCharm 中推送到 GitHub 的 `origin`。模型 API Key 仅保存在本地环境变量或被 Git 忽略的 `.env` 文件中。普通演示、离线测试与 `shell --mock` 无需真实模型。运行 `demo_live` 或真实模型 Shell 会调用配置的服务。
 
 ## 目录
 
@@ -47,15 +91,21 @@ mini_agent_os/
     core.py          # boot / submit / step / resume / run
     syscall.py       # 注册表、参数模型、L0/L1/L2 权限网关
   drivers/
-    storage.py       # SQLite WAL、事务化检查点、四张业务表及 FTS5
+    storage.py       # SQLite WAL、事务化检查点、事件日志及 FTS5
     llm.py           # MockLLM，重导出 BaseLLMDriver / LLMResponse
     openai_llm.py    # AsyncOpenAI 驱动、三种 JSON 模式、容错解析
   syscalls/
     fs.py            # PID 目录内的文件工具
     exec_py.py       # 经审批的 Python 子进程、环境过滤、超时清理
+  shell/
+    commands.py      # 命令解析及无头执行
+    render.py        # 状态、详情、日志和通知
+    cli.py           # 异步提示符、后台内核与 top
+    __main__.py      # python -m mini_agent_os.shell
 tests/
   test_kernel.py
   test_wo02.py
+  test_wo03.py
   crash_worker.py    # 强制终止测试使用的独立解释器
 ```
 
@@ -150,7 +200,7 @@ driver = MockLLMDriver(default_script=script, delay=0.01)
 
 WO02 验收见 `tests/test_wo02.py`，包含路径越权、目录符号链接/Windows junction、文件输出截断、子进程环境过滤、超时及取消清理、Windows 子进程树清理、审批/拒绝重启、L1 策略切换、并发审批去重、I/O 让出调度、JSON 容错与用量统计。
 
-WO03 的交互终端以及 WO04 的 IPC 与换页尚未实现。日志使用标准 `logging`，还没有 CLI `logs` 命令或独立持久化事件日志。
+WO03 验收见 `tests/test_wo03.py`，覆盖命令、四种非终态强杀、并发回写、跨重启事件与通知、终端刷新和退出。IPC 与换页留待 WO04。
 
 ## WO02：注册工具与权限
 
@@ -204,7 +254,7 @@ LLM_JSON_MODE=json_object
 .\.venv\Scripts\python.exe -m mini_agent_os.demo_live --env-file .env
 ```
 
-演示默认要求模型写入 `hello.txt`、读回并结束，最多 8 步、20000 Token 的步间预算。支持 `--goal`、`--db`、`--workspace`、`--approve-writes` 参数。工具需要审批时会落盘并停止推进，不自动批准；后续可以用 Kernel 的审批 API 接续，完整交互管理终端留待 WO03。`.env` 仅在显式传入 `--env-file` 时加载，已有环境变量优先。
+演示默认要求模型写入 `hello.txt`、读回并结束，最多 8 步、20000 Token 的步间预算。支持 `--goal`、`--db`、`--workspace`、`--approve-writes` 参数。工具需要审批时会落盘并停止推进。可用相同的数据库、工作目录和模型配置进入 Shell 接续审批。已有环境变量优先于 `--env-file`。
 
 `LLMConfig.json_mode` 支持 `json_object`（默认）、`json_schema`、`prompt_only`。严格 Schema 使用已注册参数模型生成对象结构，syscall 与 args 的对应关系仍由网关校验；模型服务必须支持所选模式，不支持时应明确切换配置。解析器允许 Markdown 代码块或少量前后缀，拒绝重复键、多个对象及非法参数结构。格式错误作为正常计费的观测反馈给下一步，不立即强杀。
 
