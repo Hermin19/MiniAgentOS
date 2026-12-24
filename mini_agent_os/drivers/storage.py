@@ -1,11 +1,13 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
 import aiosqlite
 
-from mini_agent_os.kernel.acb import ACB
+from mini_agent_os.kernel.acb import ACB, utc_now
+from mini_agent_os.kernel.memory import estimate_tokens
 from mini_agent_os.kernel.ports import Event
 
 
@@ -28,6 +30,7 @@ CREATE TABLE IF NOT EXISTS processes (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS processes_parent ON processes(parent_pid);
 CREATE TABLE IF NOT EXISTS kernel_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pid INTEGER NOT NULL REFERENCES processes(pid),
@@ -47,6 +50,7 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_pid_id ON messages(pid, id);
+CREATE INDEX IF NOT EXISTS messages_active ON messages(pid, id) WHERE is_paged_out = 0;
 CREATE TABLE IF NOT EXISTS memory_pages (
     page_id INTEGER PRIMARY KEY AUTOINCREMENT,
     pid INTEGER NOT NULL REFERENCES processes(pid),
@@ -108,6 +112,11 @@ class SQLiteStorage:
                     async with conn.execute(pragma):
                         pass
                 await conn.executescript(SCHEMA)
+                # Older databases stored zero for messages without an estimate.
+                await conn.execute(
+                    "UPDATE messages SET token_est = max(1, length(CAST(content AS BLOB)) / 3) "
+                    "WHERE token_est = 0"
+                )
                 await conn.commit()
             except BaseException:
                 await conn.close()
@@ -126,52 +135,64 @@ class SQLiteStorage:
                 self._connection = None
 
     @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+    async def transaction(self) -> AsyncIterator["SQLiteTransaction"]:
         async with self._lock:
             conn = self._db()
-            await conn.execute("BEGIN IMMEDIATE")
             try:
-                yield conn
+                await conn.execute("BEGIN IMMEDIATE")
+                yield SQLiteTransaction(conn)
                 await conn.commit()
             except BaseException:
                 await conn.rollback()
                 raise
 
     async def create_process(self, acb: ACB, *, events: tuple[Event, ...] = ()) -> ACB:
-        data = acb.model_dump(mode="json", exclude={"pid"})
-        columns = ", ".join(data)
-        placeholders = ", ".join("?" for _ in data)
-        async with self._transaction() as conn:
-            async with conn.execute(
-                f"INSERT INTO processes ({columns}) VALUES ({placeholders})", tuple(data.values())
-            ) as cursor:
-                pid = cursor.lastrowid
-            created = ACB.model_validate({**acb.model_dump(), "pid": pid})
-            await self._append_messages(conn, created, [{"role": "user", "content": acb.goal}])
-            await self._append_events(conn, created, events)
-        return created
+        async with self.transaction() as tx:
+            return await tx.create_process(acb, events=events)
 
     async def checkpoint(self, acb: ACB, messages: list[dict] | None = None,
                          *, events: tuple[Event, ...] = ()) -> None:
-        data = acb.model_dump(mode="json", exclude={"pid"})
-        assignments = ", ".join(f"{key} = ?" for key in data)
-        async with self._transaction() as conn:
-            async with conn.execute(
-                f"UPDATE processes SET {assignments} WHERE pid = ?", (*data.values(), acb.pid)
-            ) as cursor:
-                if cursor.rowcount != 1:
-                    raise KeyError(f"Unknown PID {acb.pid}")
-            await self._append_messages(conn, acb, messages or [])
-            await self._append_events(conn, acb, events)
+        async with self.transaction() as tx:
+            await tx.checkpoint(acb, messages, events=events)
 
-    async def _append_events(self, conn: aiosqlite.Connection, acb: ACB, events: tuple[Event, ...]) -> None:
-        if events:
-            async with conn.executemany(
-                "INSERT INTO kernel_events(pid, event_type, summary, detail_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                [(acb.pid, *event, acb.updated_at) for event in events],
-            ):
-                pass
+    async def get_active_messages(self, pid: int) -> list[dict]:
+        async with self._lock:
+            return await _rows(self._db(), "SELECT * FROM messages WHERE pid=? AND is_paged_out=0 ORDER BY id", pid)
+
+    async def page_summaries(self, pid: int) -> list[dict]:
+        async with self._lock:
+            return await _rows(self._db(), "SELECT page_id, summary FROM memory_pages WHERE pid=? ORDER BY page_id", pid)
+
+    async def process_counts(self, pid: int) -> dict:
+        async with self._lock:
+            rows = await _rows(self._db(), """
+                SELECT (SELECT count(*) FROM memory_pages WHERE pid=?) AS memory_pages,
+                       (SELECT count(*) FROM ipc_messages WHERE to_pid=? AND is_read=0) AS unread_ipc
+            """, pid, pid)
+            return rows[0]
+
+    async def archive_page(self, pid: int, messages: list[dict], summary: str) -> Event:
+        ids = [m["id"] for m in messages]
+        raw = json.dumps([{"role": m["role"], "content": m["content"]} for m in messages],
+                         ensure_ascii=False)
+        tokens = sum(m["token_est"] for m in messages)
+        now = utc_now()
+        async with self.transaction() as tx:
+            async with tx.conn.execute(
+                "INSERT INTO memory_pages(pid, summary, raw_content, created_at) VALUES(?,?,?,?)",
+                (pid, summary, raw, now),
+            ) as cursor:
+                page_id = cursor.lastrowid
+            async with tx.conn.executemany(
+                "UPDATE messages SET is_paged_out=1 WHERE pid=? AND id=? AND is_paged_out=0",
+                [(pid, mid) for mid in ids],
+            ) as cursor:
+                if cursor.rowcount != len(ids):
+                    raise ValueError("Page contains stale or foreign messages")
+            event = Event("MEMORY_PAGE_OUT", f"page={page_id} messages={len(ids)} tokens={tokens}",
+                          json.dumps({"page_id": page_id, "count": len(ids), "tokens_freed": tokens}))
+            await tx.append_events(pid, now, (event,))
+        return event
 
     async def get_events(self, pid: int, limit: int = 50) -> list[dict]:
         if limit <= 0:
@@ -183,15 +204,9 @@ class SQLiteStorage:
                 rows = await cursor.fetchall()
         return [dict(row) for row in reversed(rows)]
 
-    async def _append_messages(self, conn: aiosqlite.Connection, acb: ACB, messages: list[dict]) -> None:
-        for message in messages:
-            async with conn.execute(
-                "INSERT INTO messages(pid, role, content, token_est, is_paged_out, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (acb.pid, message["role"], message["content"], message.get("token_est", 0),
-                 message.get("is_paged_out", 0), acb.updated_at),
-            ):
-                pass
+    async def get_messages(self, pid: int) -> list[dict]:
+        async with self._lock:
+            return await _rows(self._db(), "SELECT * FROM messages WHERE pid=? ORDER BY id", pid)
 
     async def get_process(self, pid: int) -> ACB:
         async with self._lock:
@@ -203,14 +218,125 @@ class SQLiteStorage:
 
     async def list_processes(self) -> list[ACB]:
         async with self._lock:
-            async with self._db().execute("SELECT * FROM processes ORDER BY pid") as cursor:
-                rows = await cursor.fetchall()
-        return [ACB.model_validate(dict(row)) for row in rows]
+            rows = await _rows(self._db(), "SELECT * FROM processes ORDER BY pid")
+        return [ACB.model_validate(row) for row in rows]
 
-    async def get_messages(self, pid: int) -> list[dict]:
-        async with self._lock:
-            async with self._db().execute(
-                "SELECT * FROM messages WHERE pid = ? ORDER BY id", (pid,)
-            ) as cursor:
-                rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+
+async def _rows(conn: aiosqlite.Connection, sql: str, *params) -> list[dict]:
+    async with conn.execute(sql, params) as cursor:
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+class SQLiteTransaction:
+    """Use only inside SQLiteStorage.transaction(), which owns the lock and commit."""
+
+    def __init__(self, conn: aiosqlite.Connection):
+        self.conn = conn
+
+    async def create_process(self, acb: ACB, *, events: tuple[Event, ...] = ()) -> ACB:
+        data = acb.model_dump(mode="json", exclude={"pid"})
+        columns = ", ".join(data)
+        placeholders = ", ".join("?" for _ in data)
+        async with self.conn.execute(
+            f"INSERT INTO processes ({columns}) VALUES ({placeholders})", tuple(data.values())
+        ) as cursor:
+            pid = cursor.lastrowid
+        created = ACB.model_validate({**acb.model_dump(), "pid": pid})
+        await self._append_messages(created, [{"role": "user", "content": acb.goal}])
+        await self.append_events(created.pid, created.updated_at, events)
+        return created
+
+    async def checkpoint(self, acb: ACB, messages: list[dict] | None = None,
+                         *, events: tuple[Event, ...] = ()) -> None:
+        data = acb.model_dump(mode="json", exclude={"pid"})
+        assignments = ", ".join(f"{key} = ?" for key in data)
+        async with self.conn.execute(
+            f"UPDATE processes SET {assignments} WHERE pid = ?", (*data.values(), acb.pid)
+        ) as cursor:
+            if cursor.rowcount != 1:
+                raise KeyError(f"Unknown PID {acb.pid}")
+        await self._append_messages(acb, messages or [])
+        await self.append_events(acb.pid, acb.updated_at, events)
+
+    async def append_events(self, pid: int, timestamp: str, events: tuple[Event, ...]) -> None:
+        if events:
+            async with self.conn.executemany(
+                "INSERT INTO kernel_events(pid, event_type, summary, detail_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(pid, *event, timestamp) for event in events],
+            ):
+                pass
+
+    async def _append_messages(self, acb: ACB, messages: list[dict]) -> None:
+        for message in messages:
+            async with self.conn.execute(
+                "INSERT INTO messages(pid, role, content, token_est, is_paged_out, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (acb.pid, message["role"], message["content"],
+                 message.get("token_est") or estimate_tokens(message["content"]),
+                 message.get("is_paged_out", 0), acb.updated_at),
+            ):
+                pass
+
+    async def spawn_limits(self, pid: int) -> tuple[int, int]:
+        rows = await _rows(self.conn, """
+            WITH RECURSIVE ancestors(pid) AS (
+                SELECT parent_pid FROM processes WHERE pid=?
+                UNION
+                SELECT p.parent_pid FROM processes p JOIN ancestors a ON p.pid=a.pid
+            )
+            SELECT count(pid) AS depth,
+                   (SELECT count(*) FROM processes WHERE parent_pid=?) AS children
+            FROM ancestors
+        """, pid, pid)
+        return rows[0]["depth"], rows[0]["children"]
+
+    async def list_children(self, pid: int) -> list[dict]:
+        return await _rows(self.conn, """
+            SELECT pid, status, step_count, token_used, result, error_reason
+            FROM processes WHERE parent_pid=? ORDER BY pid
+        """, pid)
+
+    async def send_msg(self, pid: int, to_pid: int, payload: str) -> int | None:
+        async with self.conn.execute("""
+            INSERT INTO ipc_messages(from_pid, to_pid, payload, created_at)
+            SELECT ?, pid, ?, ? FROM processes WHERE pid=? AND pid<>?
+        """, (pid, payload, utc_now(), to_pid, pid)) as cursor:
+            return cursor.lastrowid if cursor.rowcount else None
+
+    async def read_msg(self, pid: int, limit: int) -> list[dict]:
+        rows = await _rows(self.conn, """
+            SELECT id, from_pid, payload, created_at FROM ipc_messages
+            WHERE to_pid=? AND is_read=0 ORDER BY id LIMIT ?
+        """, pid, limit)
+        if rows:
+            await self.conn.execute(
+                "UPDATE ipc_messages SET is_read=1 WHERE to_pid=? AND is_read=0 AND id<=?",
+                (pid, rows[-1]["id"]),
+            )
+        return rows
+
+    async def recall(self, pid: int, page_id: int | None, terms: list[str], limit: int) -> list[dict]:
+        fields = "p.page_id, p.summary, substr(p.raw_content, 1, 4000) AS raw_content"
+        if page_id is not None:
+            return await _rows(self.conn,
+                               f"SELECT {fields} FROM memory_pages p WHERE p.pid=? AND p.page_id=?",
+                               pid, page_id)
+        if not terms:
+            return []
+        match = " AND ".join(f'"{term}"' for term in terms)
+        pages = await _rows(self.conn, f"""
+            SELECT {fields} FROM memory_pages p
+            JOIN memory_pages_fts ON memory_pages_fts.rowid=p.page_id
+            WHERE p.pid=? AND memory_pages_fts MATCH ?
+            ORDER BY memory_pages_fts.rank, p.page_id DESC LIMIT ?
+        """, pid, match, limit)
+        # unicode61 can treat an entire unspaced Chinese sentence as a single
+        # token. On a miss, allow literal substring search within this PID only.
+        if not pages and len(terms) == 1 and any("\u3400" <= c <= "\u9fff" for c in terms[0]):
+            return await _rows(self.conn, f"""
+                SELECT {fields} FROM memory_pages p
+                WHERE p.pid=? AND (instr(p.summary, ?) OR instr(p.raw_content, ?))
+                ORDER BY p.page_id DESC LIMIT ?
+            """, pid, terms[0], terms[0], limit)
+        return pages

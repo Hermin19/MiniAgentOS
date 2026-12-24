@@ -127,7 +127,8 @@ class ShellController:
 
         pid = args.pid
         if cmd == "show":
-            return render.details(await kernel.storage.get_process(pid))
+            acb = await kernel.storage.get_process(pid)
+            return render.details(acb, **await kernel.storage.process_counts(pid))
         if cmd == "logs":
             await kernel.storage.get_process(pid)
             return render.timeline(pid, await kernel.storage.get_events(pid, limit=args.tail))

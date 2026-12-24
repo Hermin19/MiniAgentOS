@@ -1,6 +1,8 @@
-# MiniAgentOS · Work Orders 01–03
+# MiniAgentOS · Work Orders 01–04
 
-面向课设的单机 Agent 微内核。当前实现进程状态机、协作式步长调度、SQLite 检查点、人工中断恢复、MockLLM、OpenAI 兼容驱动、权限网关及受控文件/子进程工具。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
+面向课设的单机 Agent 微内核。支持协作式调度、SQLite 检查点、人工审批、权限网关、父子进程协作、IPC 邮箱与上下文换页。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
+
+从 WO04 起，较大改动统一记录在 [设计与验收记录](docs/ACCEPTANCE.md)。可用 `python -m mini_agent_os.shell --mock --team --db team.db` 启动双子进程与换页演示，进入终端后输入 `submit "team demo"`。
 
 ## 安装与验收
 
@@ -91,6 +93,7 @@ mini_agent_os/
     scheduler.py     # 优先级队列、配额检查
     core.py          # boot / submit / step / resume / run
     syscall.py       # 注册表、参数模型、L0/L1/L2 权限网关
+    memory.py        # 估算、换页、摘要指针与上下文装载
   drivers/
     storage.py       # SQLite WAL、事务化检查点、事件日志及 FTS5
     llm.py           # MockLLM，重导出 BaseLLMDriver / LLMResponse
@@ -98,6 +101,8 @@ mini_agent_os/
   syscalls/
     fs.py            # PID 目录内的文件工具
     exec_py.py       # 经审批的 Python 子进程、环境过滤、超时清理
+    ipc.py           # 进程派生、直接子进程和邮箱
+    memory.py        # 按 PID 召回记忆页
   shell/
     commands.py      # 命令解析及无头执行
     render.py        # 状态、详情、日志和通知
@@ -107,6 +112,7 @@ tests/
   test_kernel.py
   test_wo02.py
   test_wo03.py
+  test_wo04.py
   crash_worker.py    # 强制终止测试使用的独立解释器
 ```
 
@@ -159,7 +165,7 @@ asyncio.run(main())
 
 数据库自动建立 `processes`、`messages`、`memory_pages`、`ipc_messages`，以及 `memory_pages_fts` 与插入/更新/删除同步触发器。使用 WAL、FULL synchronous 和外键约束。FTS5 不可用时启动明确失败，不静默省略。
 
-每个 step 先持久化 `RUNNING`，收到响应后把 ACB、计数、输出消息和挂起指令放在同一事务中提交。任一消息写入失败会回滚整个检查点。表中的归档、IPC、`token_est` 字段为后续工单预留，本阶段不进行换页或 IPC 操作。
+每个 step 先持久化 `RUNNING`，收到响应后把 ACB、计数、输出消息和挂起指令放在同一事务中提交。任一消息写入失败会回滚整个检查点。IPC 读写和子进程创建与调用方的结果检查点一同提交。归档、换出标记和换页事件也在同一事务内完成。
 
 启动时：
 
@@ -201,7 +207,7 @@ driver = MockLLMDriver(default_script=script, delay=0.01)
 
 WO02 验收见 `tests/test_wo02.py`，包含路径越权、目录符号链接/Windows junction、文件输出截断、子进程环境过滤、超时及取消清理、Windows 子进程树清理、审批/拒绝重启、L1 策略切换、并发审批去重、I/O 让出调度、JSON 容错与用量统计。
 
-WO03 验收见 `tests/test_wo03.py`，覆盖命令、四种非终态强杀、并发回写、跨重启事件与通知、终端刷新和退出。IPC 与换页留待 WO04。
+WO03 验收见 `tests/test_wo03.py`，覆盖命令、四种非终态强杀、并发回写、跨重启事件与通知、终端刷新和退出。WO04 的进程树、邮箱和虚拟内存验收见 [统一记录](docs/ACCEPTANCE.md)。
 
 ## WO02：注册工具与权限
 
@@ -222,8 +228,8 @@ kernel = Kernel(storage, driver, gateway=gateway)
 
 | 级别 | 调用 | 策略 |
 | --- | --- | --- |
-| L0 | `sys_noop`、`sys_exit`、`sys_read_file`、`sys_list_dir` | 自动执行 |
-| L1 | `sys_write_file` | 默认放行，可用 `require_l1_approval=True` 要求审批 |
+| L0 | `sys_noop`、`sys_exit`、`sys_read_file`、`sys_list_dir`、`sys_list_children`、`sys_read_msg`、`sys_recall_memory` | 自动执行 |
+| L1 | `sys_write_file`、`sys_spawn`、`sys_send_msg` | 默认放行，可用 `require_l1_approval=True` 要求审批 |
 | L2 | `sys_delete_file`、`sys_exec_py`、`sys_ask_human` | 总是挂起，前两项审批执行，最后一项等待人类回复 |
 
 文件工具拒绝绝对路径、盘符相对路径、UNC、`..`、Windows ADS/保留设备名，以及解析后位于 PID 目录外的链接；根 PID 目录本身也不允许被链接替换。读取默认最多 16 KiB，写入最多 1 MiB，目录列表最多 200 项。

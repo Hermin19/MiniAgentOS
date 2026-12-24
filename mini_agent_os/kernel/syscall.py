@@ -1,12 +1,13 @@
 """Validated syscall registry and permission policy; no concrete tool imports."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Awaitable, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from mini_agent_os.config import PermissionPolicy
-from mini_agent_os.kernel.acb import SyscallRequest
+from mini_agent_os.config import KernelConfig, PermissionPolicy
+from mini_agent_os.kernel.acb import ACB, SyscallRequest
+from mini_agent_os.kernel.ports import Event, TransactionPort
 
 
 class PermissionLevel(IntEnum):
@@ -27,8 +28,20 @@ class HumanArgs(SyscallArgs):
     question: str = ""
 
 
+@dataclass
+class CallContext:
+    """Kernel-owned identity and effects for a single SQLite transaction."""
+    caller: ACB
+    config: KernelConfig
+    tx: TransactionPort
+    events: list[Event] = field(default_factory=list)
+    child: ACB | None = None
+    child_events: tuple[Event, ...] = ()
+
+
 Handler = Callable[[int, BaseModel], Awaitable[dict]]
-CallKind = Literal["observation", "exit", "human", "io"]
+DatabaseHandler = Callable[[CallContext, BaseModel], Awaitable[dict]]
+CallKind = Literal["observation", "exit", "human", "io", "database"]
 
 
 @dataclass(frozen=True)
@@ -36,7 +49,7 @@ class SyscallSpec:
     name: str
     args_model: type[BaseModel]
     level: PermissionLevel
-    handler: Handler
+    handler: Handler | DatabaseHandler
     kind: CallKind = "io"
     description: str = ""
 
@@ -92,9 +105,16 @@ class SyscallGateway:
             call.spec.level == PermissionLevel.L1 and self.policy.require_l1_approval
         )
 
-    async def execute(self, pid: int, call: PreparedCall, *, approved: bool = False) -> dict:
+    async def execute(self, pid: int, call: PreparedCall, *, approved: bool = False,
+                      context: CallContext | None = None) -> dict:
         if self.needs_approval(call) and not approved:
             raise PermissionError("Human approval required")
+        if call.spec.kind == "database":
+            if context is None or context.caller.pid != pid:
+                raise PermissionError("Missing caller transaction")
+            # Let database errors abort the whole transaction, including read receipts.
+            output = await call.spec.handler(context, call.args)
+            return {"ok": True, "syscall": call.spec.name, **output}
         try:
             output = await call.spec.handler(pid, call.args)
             return {"ok": True, "syscall": call.spec.name, **output}

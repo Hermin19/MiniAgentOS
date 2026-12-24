@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from mini_agent_os.kernel.acb import SyscallRequest
 from mini_agent_os.kernel.ports import BaseLLMDriver, LLMResponse
 
-__all__ = ["BaseLLMDriver", "LLMResponse", "MockLLMDriver"]
+__all__ = ["BaseLLMDriver", "LLMResponse", "MockLLMDriver", "TeamDemoDriver"]
 
 
 class MockLLMDriver(BaseLLMDriver):
@@ -57,3 +57,30 @@ class MockLLMDriver(BaseLLMDriver):
                 raise RuntimeError(f"Mock script exhausted for PID {pid} at step {index}")
             index = len(script) - 1
         return script[index].model_copy(deep=True)
+
+
+class TeamDemoDriver(BaseLLMDriver):
+    """Offline collaboration example driven by durable step counts and tool replies."""
+
+    async def step(self, messages: list[dict], available_syscalls: list[dict]) -> LLMResponse:
+        await asyncio.sleep(0.25)
+        meta = json.loads(messages[0]["content"])["mini_agent_os"]
+        step, parent = meta["step_count"], meta["parent_pid"]
+
+        def call(name: str, **args) -> LLMResponse:
+            return LLMResponse(request=SyscallRequest(syscall=name, args=args), tokens_used=100)
+
+        if parent is not None:
+            if not step:
+                return call("sys_send_msg", to_pid=parent, payload=messages[-1]["content"] + " complete")
+            return call("sys_exit", result="sent")
+        if step < 2:
+            return call("sys_spawn", goal=("north", "south")[step])
+        if step < 4:
+            return call("sys_list_children")
+        if step == 4:
+            return call("sys_recall_memory", query="north")
+        if step == 5:
+            return call("sys_read_msg")
+        inbox = json.loads(messages[-1]["content"]).get("kernel_observation", {}).get("messages", [])
+        return call("sys_exit", result=", ".join(m["payload"] for m in inbox) or "No replies")

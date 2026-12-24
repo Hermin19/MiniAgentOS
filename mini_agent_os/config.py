@@ -4,10 +4,27 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 
+class IPCConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    max_spawn_depth: int = Field(default=2, ge=0)
+    max_children_per_parent: int = Field(default=5, ge=0)
+    default_child_budget: int | None = Field(default=None, gt=0)
+
+
+class MemoryConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    page_out_threshold_tokens: int = Field(default=3000, ge=0)
+    keep_recent_messages: int = Field(default=4, ge=0)
+
+
 class KernelConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     database_path: Path = Path("mini_agent_os.db")
+    ipc: IPCConfig = Field(default_factory=IPCConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     default_priority: int = Field(default=5, ge=0, strict=True)
     default_token_budget: int = Field(default=5000, ge=0, strict=True)
     default_max_steps: int = Field(default=20, ge=0, strict=True)

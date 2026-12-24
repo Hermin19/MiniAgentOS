@@ -39,18 +39,18 @@ def processes(rows: list[ACB], *, active: bool = False, top: bool = False) -> Ta
         title += "   Ctrl+C to return"
     table = Table(title=title, title_justify="left", title_style="bold cyan",
                   box=box.SIMPLE, header_style="bold", padding=(0, 1), expand=True)
-    for label in ("PID", "Status", "Prio", "Steps", "Tokens/Budget", "Pending"):
+    for label in ("PID", "PPID", "Status", "Prio", "Steps", "Tokens/Budget", "Pending"):
         table.add_column(label, no_wrap=True)
     table.add_column("Goal", ratio=1, overflow="ellipsis", no_wrap=True, min_width=4)
     for p in live if active else rows:
         pending = json.loads(p.pending_syscall_json)["syscall"] if p.pending_syscall_json else "-"
-        table.add_row(str(p.pid), Text(p.status.value, COLORS[p.status]), str(p.priority),
+        table.add_row(str(p.pid), str(p.parent_pid or "-"), Text(p.status.value, COLORS[p.status]), str(p.priority),
                       f"{p.step_count}/{p.max_steps}", f"{p.token_used}/{p.token_budget}",
                       Text(clean(pending)), Text(clean(p.goal).replace("\n", " ")))
     return table
 
 
-def details(p: ACB) -> Group:
+def details(p: ACB, *, memory_pages: int = 0, unread_ipc: int = 0) -> Group:
     fields = Table.grid(padding=(0, 2))
     fields.add_column(style="cyan")
     fields.add_column(overflow="fold")
@@ -58,6 +58,8 @@ def details(p: ACB) -> Group:
         if key != "pending_syscall_json":
             fields.add_row(key, Text("-" if value is None else clean(str(value)),
                                      style=COLORS[p.status] if key == "status" else ""))
+    fields.add_row("memory_pages", str(memory_pages))
+    fields.add_row("unread_ipc", str(unread_ipc))
     if not p.pending_syscall_json:
         return Group(fields)
     payload = json.loads(p.pending_syscall_json)

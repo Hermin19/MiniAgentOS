@@ -7,9 +7,10 @@ from collections.abc import Awaitable, Callable
 
 from mini_agent_os.config import KernelConfig
 from mini_agent_os.kernel.acb import ACB, InvalidStateTransitionError, ProcessStatus as S, SyscallRequest
-from mini_agent_os.kernel.ports import BaseLLMDriver, Event, LLMResponse, StoragePort
+from mini_agent_os.kernel.memory import MemoryManager
+from mini_agent_os.kernel.ports import BaseLLMDriver, BaseSummarizer, Event, LLMResponse, StoragePort
 from mini_agent_os.kernel.scheduler import Scheduler, quota_error
-from mini_agent_os.kernel.syscall import PreparedCall, SyscallGateway, SyscallValidationError
+from mini_agent_os.kernel.syscall import CallContext, PreparedCall, SyscallGateway, SyscallValidationError
 
 logger = logging.getLogger(__name__)
 Listener = Callable[[dict], Awaitable[None] | None]
@@ -21,7 +22,7 @@ def observation(data: dict) -> dict:
 
 def result_event(output: dict) -> Event:
     # Never duplicate tool inputs, file contents or subprocess streams in the timeline.
-    fields = {k: output[k] for k in ("ok", "error", "exit_code", "timed_out", "bytes_written",
+    fields = {k: output[k] for k in ("ok", "error", "reason", "exit_code", "timed_out", "bytes_written",
                                       "truncated", "deleted") if k in output}
     summary = " ".join(f"{key}={value}" for key, value in fields.items())
     return Event("SYSCALL_RESULT", f"{output['syscall']} {summary}", json.dumps(fields))
@@ -29,11 +30,12 @@ def result_event(output: dict) -> Event:
 
 class Kernel:
     def __init__(self, storage: StoragePort, llm_driver: BaseLLMDriver, config: KernelConfig | None = None,
-                 *, gateway: SyscallGateway | None = None) -> None:
+                 *, gateway: SyscallGateway | None = None, summarizer: BaseSummarizer | None = None) -> None:
         self.storage = storage
         self.llm_driver = llm_driver
         self.config = config or KernelConfig()
         self.gateway = gateway or SyscallGateway()
+        self.memory_manager = MemoryManager(storage, self.config.memory, summarizer)
         self.scheduler = Scheduler()
         self._step_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
@@ -84,13 +86,16 @@ class Kernel:
         if after.status == S.KILLED:
             records += (Event("KILLED", after.error_reason or "Killed"),)
         await self.storage.checkpoint(after, messages, events=records)
+        self._committed(after, records)
+        return after
+
+    def _committed(self, after: ACB, records: tuple[Event, ...]) -> None:
         if after.status == S.READY:
             self.scheduler.enqueue(after)
         elif after.status == S.KILLED:
             self.scheduler.discard(after.pid)
         self._publish(after, records)
         self._wake.set()
-        return after
 
     async def boot(self) -> None:
         async with self._control_lock:
@@ -222,6 +227,13 @@ class Kernel:
         return task
 
     async def _complete_io(self, pid: int, call: PreparedCall, *, approved: bool) -> None:
+        if call.spec.kind == "database":
+            async with self._control_lock:
+                before = await self.storage.get_process(pid)
+                if before.status != S.WAITING_IO:
+                    return
+                await self._database_call(before, call, approved)
+            return
         output = await self.gateway.execute(pid, call, approved=approved)
         async with self._control_lock:
             acb = await self.storage.get_process(pid)
@@ -230,17 +242,28 @@ class Kernel:
             await self._save(acb, acb.transition(S.READY, pending_syscall_json=None),
                              result_event(output), messages=[observation(output)])
 
+    async def _database_call(self, before: ACB, call: PreparedCall, approved: bool) -> None:
+        # A crash must not consume a letter or create a child without also
+        # recording the result in the caller's context.
+        async with self.storage.transaction() as tx:
+            ctx = CallContext(before, self.config, tx)
+            output = await self.gateway.execute(before.pid, call, approved=approved, context=ctx)
+            after = before.transition(S.READY, pending_syscall_json=None)
+            records = (Event("STATE_CHANGE", "WAITING_IO -> READY"), *ctx.events, result_event(output))
+            await tx.checkpoint(after, [observation(output)], events=records)
+        if ctx.child is not None:
+            self._committed(ctx.child, ctx.child_events)
+        self._committed(after, records)
+
     def _check_io_failures(self) -> None:
         if self._io_failures:
             raise self._io_failures.pop(0)
 
     async def _infer(self, acb: ACB) -> LLMResponse:
-        history = await self.storage.get_messages(acb.pid)
-        context = [{"role": "system", "content": json.dumps({
-            "mini_agent_os": {"pid": acb.pid, "step_count": acb.step_count},
-            "instruction": "Return exactly one syscall JSON. Leave thought empty or use a brief public action label.",
-        })}]
-        context.extend({"role": m["role"], "content": m["content"]} for m in history if not m["is_paged_out"])
+        event = await self.memory_manager.maybe_page_out(acb.pid)
+        if event:
+            self._publish(acb, (event,))
+        context = await self.memory_manager.context(acb)
         response = await asyncio.wait_for(
             self.llm_driver.step(context, self.gateway.available_syscalls()), self.config.llm_timeout_seconds
         )
@@ -323,7 +346,7 @@ class Kernel:
             after = acb.transition(S.WAITING_HUMAN, **changes, pending_syscall_json=content)
             kind = "HUMAN_REQUIRED" if call.spec.kind == "human" else "APPROVAL_REQUIRED"
             events.append(Event(kind, call.spec.name))
-        elif call.spec.kind == "io":
+        elif call.spec.kind in ("io", "database"):
             after = acb.transition(S.WAITING_IO, **changes, pending_syscall_json=content)
         else:
             after = acb.transition(S.READY, **changes)
