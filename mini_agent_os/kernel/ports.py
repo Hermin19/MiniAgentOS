@@ -2,7 +2,7 @@
 from abc import ABC, abstractmethod
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mini_agent_os.kernel.acb import ACB, SyscallRequest
 
@@ -10,8 +10,17 @@ from mini_agent_os.kernel.acb import ACB, SyscallRequest
 class LLMResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    request: SyscallRequest
+    request: SyscallRequest | None = None
     tokens_used: int = Field(ge=0, strict=True)
+    format_error: str | None = None
+    raw_content: str = ""
+    tokens_estimated: bool = False
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> "LLMResponse":
+        if (self.request is None) == (self.format_error is None):
+            raise ValueError("Exactly one of request or format_error is required")
+        return self
 
 
 class BaseLLMDriver(ABC):

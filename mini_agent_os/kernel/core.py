@@ -7,26 +7,22 @@ from mini_agent_os.config import KernelConfig
 from mini_agent_os.kernel.acb import ACB, InvalidStateTransitionError, ProcessStatus as S
 from mini_agent_os.kernel.ports import BaseLLMDriver, LLMResponse, StoragePort
 from mini_agent_os.kernel.scheduler import Scheduler, quota_error
+from mini_agent_os.kernel.syscall import PreparedCall, SyscallGateway, SyscallValidationError
+from mini_agent_os.kernel.acb import SyscallRequest
 
 logger = logging.getLogger(__name__)
 
-AVAILABLE_SYSCALLS = [
-    {"name": "sys_noop", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "sys_ask_human", "parameters": {
-        "type": "object", "properties": {"question": {"type": "string"}}, "additionalProperties": False,
-    }},
-    {"name": "sys_exit", "parameters": {
-        "type": "object", "properties": {"result": {"type": "string"}}, "required": ["result"],
-        "additionalProperties": False,
-    }},
-]
+def observation(data: dict) -> dict:
+    return {"role": "user", "content": json.dumps({"kernel_observation": data}, ensure_ascii=False)}
 
 
 class Kernel:
-    def __init__(self, storage: StoragePort, llm_driver: BaseLLMDriver, config: KernelConfig | None = None) -> None:
+    def __init__(self, storage: StoragePort, llm_driver: BaseLLMDriver, config: KernelConfig | None = None,
+                 *, gateway: SyscallGateway | None = None) -> None:
         self.storage = storage
         self.llm_driver = llm_driver
         self.config = config or KernelConfig()
+        self.gateway = gateway or SyscallGateway()
         self.scheduler = Scheduler()
         self._step_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
@@ -34,6 +30,9 @@ class Kernel:
         self._booted = False
         self._stopping = False
         self._last_dispatch = 0.0
+        self._io_tasks: dict[int, asyncio.Task] = {}
+        self._io_failures: list[BaseException] = []
+        self._closing = False
 
     async def boot(self) -> None:
         async with self._control_lock:
@@ -44,17 +43,25 @@ class Kernel:
             for acb in await self.storage.list_processes():
                 self._last_dispatch = max(self._last_dispatch, acb.last_run_at)
                 if acb.status in {S.RUNNING, S.WAITING_IO}:
-                    acb = acb.transition(S.READY)
-                    await self.storage.checkpoint(acb)
+                    recovered = []
+                    if acb.status == S.WAITING_IO:
+                        recovered.append(observation({
+                            "ok": False, "error": "IO_INTERRUPTED", "outcome_uncertain": True,
+                            "message": "Previous syscall execution was interrupted by kernel restart; verify workspace state before retrying.",
+                        }))
+                    acb = acb.transition(S.READY, pending_syscall_json=None)
+                    await self.storage.checkpoint(acb, recovered)
                     logger.info("Recovered PID %s", acb.pid)
                 if acb.status == S.READY:
                     self.scheduler.enqueue(acb)
             self._stopping = False
+            self._closing = False
+            self._io_failures.clear()
             self._booted = True
             self._wake.set()
 
     def _require_boot(self) -> None:
-        if not self._booted:
+        if not self._booted or self._closing:
             raise RuntimeError("Call boot() before operating the kernel")
 
     async def submit(
@@ -82,10 +89,72 @@ class Kernel:
             acb = await self.storage.get_process(pid)
             if acb.status != S.WAITING_HUMAN:
                 raise InvalidStateTransitionError(f"PID {pid} is not WAITING_HUMAN ({acb.status.value})")
+            if self._pending_call(acb).spec.kind != "human":
+                raise InvalidStateTransitionError("Permission waits require approve_syscall or reject_syscall")
             acb = acb.transition(S.READY, pending_syscall_json=None)
             await self.storage.checkpoint(acb, [{"role": "user", "content": reply_text}])
             self.scheduler.enqueue(acb)
             self._wake.set()
+
+    def _pending_call(self, acb: ACB) -> PreparedCall:
+        if acb.status != S.WAITING_HUMAN or acb.pending_syscall_json is None:
+            raise InvalidStateTransitionError(f"PID {acb.pid} has no pending human request")
+        return self.gateway.prepare(SyscallRequest.model_validate_json(acb.pending_syscall_json))
+
+    async def approve_syscall(self, pid: int) -> None:
+        async with self._control_lock:
+            self._require_boot()
+            acb = await self.storage.get_process(pid)
+            call = self._pending_call(acb)
+            if call.spec.kind == "human":
+                raise InvalidStateTransitionError("Human questions require resume_human")
+            acb = acb.transition(S.WAITING_IO)
+            await self.storage.checkpoint(acb)
+            task = self._launch_io(acb, call, approved=True)
+        # Execution remains owned by the kernel if the approving UI is cancelled.
+        await asyncio.shield(task)
+
+    async def reject_syscall(self, pid: int, reason: str = "") -> None:
+        async with self._control_lock:
+            self._require_boot()
+            if not isinstance(reason, str):
+                raise TypeError("reason must be a string")
+            acb = await self.storage.get_process(pid)
+            call = self._pending_call(acb)
+            if call.spec.kind == "human":
+                raise InvalidStateTransitionError("Human questions require resume_human")
+            acb = acb.transition(S.READY, pending_syscall_json=None)
+            await self.storage.checkpoint(acb, [observation({
+                "ok": False, "syscall": call.spec.name, "error": "SYSCALL_REJECTED", "reason": reason,
+            })])
+            self.scheduler.enqueue(acb)
+            self._wake.set()
+
+    def _launch_io(self, acb: ACB, call: PreparedCall, *, approved: bool = False) -> asyncio.Task:
+        task = asyncio.create_task(self._complete_io(acb.pid, call, approved=approved))
+        self._io_tasks[acb.pid] = task
+
+        def done(completed: asyncio.Task) -> None:
+            self._io_tasks.pop(acb.pid, None)
+            if not completed.cancelled() and completed.exception() is not None:
+                self._io_failures.append(completed.exception())
+            self._wake.set()
+
+        task.add_done_callback(done)
+        return task
+
+    async def _complete_io(self, pid: int, call: PreparedCall, *, approved: bool) -> None:
+        output = await self.gateway.execute(pid, call, approved=approved)
+        async with self._control_lock:
+            acb = await self.storage.get_process(pid)
+            acb = acb.transition(S.READY, pending_syscall_json=None)
+            await self.storage.checkpoint(acb, [observation(output)])
+            self.scheduler.enqueue(acb)
+            self._wake.set()
+
+    def _check_io_failures(self) -> None:
+        if self._io_failures:
+            raise self._io_failures.pop(0)
 
     async def step_once(self) -> ACB | None:
         """Dispatch one PID. None means no READY work, including human-only waits."""
@@ -113,7 +182,7 @@ class Kernel:
             context.extend({"role": m["role"], "content": m["content"]} for m in history if not m["is_paged_out"])
             try:
                 response = await asyncio.wait_for(
-                    self.llm_driver.step(context, AVAILABLE_SYSCALLS), self.config.llm_timeout_seconds
+                    self.llm_driver.step(context, self.gateway.available_syscalls()), self.config.llm_timeout_seconds
                 )
                 response = LLMResponse.model_validate(response)
             except asyncio.CancelledError:
@@ -129,40 +198,61 @@ class Kernel:
             request = response.request
             used, steps = acb.token_used + response.tokens_used, acb.step_count + 1
             changes = {"token_used": used, "step_count": steps}
-            messages = [{"role": "assistant", "content": request.model_dump_json()}]
+            messages = [{"role": "assistant", "content": request.model_dump_json() if request else response.raw_content}]
+            call = None
+            error = response.format_error
+            if request is not None:
+                try:
+                    call = self.gateway.prepare(request)
+                except SyscallValidationError as exc:
+                    error = str(exc)
+            if error:
+                messages.append(observation({"ok": False, "error": error,
+                                             "message": "Return one valid syscall JSON using the registered argument schema."}))
             if used >= acb.token_budget:
                 acb = acb.transition(S.KILLED, **changes, error_reason="QUOTA_EXCEEDED")
-            elif request.syscall == "sys_exit" and set(request.args) == {"result"} and isinstance(request.args["result"], str):
-                acb = acb.transition(S.TERMINATED, **changes, result=request.args["result"])
+            elif call is not None and call.spec.kind == "exit":
+                output = await self.gateway.execute(pid, call)
+                acb = acb.transition(S.TERMINATED, **changes, result=output["result"])
             elif steps >= acb.max_steps:
                 acb = acb.transition(S.KILLED, **changes, error_reason="MAX_STEPS_EXCEEDED")
-            elif request.syscall == "sys_ask_human" and set(request.args) <= {"question"} and isinstance(request.args.get("question", ""), str):
+            elif call is None:
+                acb = acb.transition(S.READY, **changes)
+            elif self.gateway.needs_approval(call):
                 acb = acb.transition(S.WAITING_HUMAN, **changes, pending_syscall_json=request.model_dump_json())
+            elif call.spec.kind == "io":
+                acb = acb.transition(S.WAITING_IO, **changes, pending_syscall_json=request.model_dump_json())
             else:
                 acb = acb.transition(S.READY, **changes)
-                if request.syscall == "sys_noop" and not request.args:
-                    observation = {"ok": True, "syscall": request.syscall}
-                else:
-                    observation = {"ok": False, "error": "UNKNOWN_SYSCALL_OR_INVALID_ARGS", "syscall": request.syscall}
-                messages.append({"role": "user", "content": json.dumps({"kernel_observation": observation})})
+                messages.append(observation(await self.gateway.execute(pid, call)))
             await self.storage.checkpoint(acb, messages)
-            logger.info("PID %s step=%s syscall=%s state=%s tokens=%s", pid, steps, request.syscall, acb.status.value, used)
+            logger.info("PID %s step=%s syscall=%s state=%s tokens=%s", pid, steps,
+                        request.syscall if request else "INVALID_JSON", acb.status.value, used)
+            if acb.status == S.WAITING_IO:
+                self._launch_io(acb, call)
             if acb.status == S.READY:
                 self.scheduler.enqueue(acb)
                 self._wake.set()
             return acb
 
     async def run_until_idle(self) -> None:
-        """Drain runnable work; human waits are idle, not completed tasks."""
+        """Drain READY and in-flight I/O work; human-only waits are idle."""
         self._require_boot()
-        while not self._stopping and await self.step_once() is not None:
-            pass
+        while not self._stopping:
+            self._wake.clear()
+            self._check_io_failures()
+            if await self.step_once() is None:
+                if not self._io_tasks:
+                    self._check_io_failures()
+                    return
+                await self._wake.wait()
 
     async def run(self) -> None:
         """Background event loop; submit/resume wake it without polling."""
         self._require_boot()
         while not self._stopping:
             self._wake.clear()
+            self._check_io_failures()
             if await self.step_once() is None and not self._stopping:
                 await self._wake.wait()
 
@@ -174,6 +264,10 @@ class Kernel:
     async def close(self) -> None:
         self.stop()
         async with self._step_lock:
+            self._closing = True
+            # Drain already authorized tools before closing their checkpoint DB.
+            # Each Python tool has its own hard execution timeout.
+            await asyncio.gather(*list(self._io_tasks.values()), return_exceptions=True)
             async with self._control_lock:
                 await self.storage.close()
                 self._booted = False

@@ -23,7 +23,7 @@ LEGAL_TRANSITIONS: dict[ProcessStatus, frozenset[ProcessStatus]] = {
     S.READY: frozenset({S.RUNNING, S.KILLED}),
     S.RUNNING: frozenset({S.READY, S.WAITING_IO, S.WAITING_HUMAN, S.TERMINATED, S.KILLED}),
     S.WAITING_IO: frozenset({S.READY, S.WAITING_HUMAN, S.KILLED}),
-    S.WAITING_HUMAN: frozenset({S.READY, S.KILLED}),
+    S.WAITING_HUMAN: frozenset({S.READY, S.WAITING_IO, S.KILLED}),
     S.TERMINATED: frozenset(),
     S.KILLED: frozenset(),
 }

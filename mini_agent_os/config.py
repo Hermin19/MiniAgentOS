@@ -1,6 +1,7 @@
 from pathlib import Path
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 
 class KernelConfig(BaseModel):
@@ -11,3 +12,30 @@ class KernelConfig(BaseModel):
     default_token_budget: int = Field(default=5000, ge=0, strict=True)
     default_max_steps: int = Field(default=20, ge=0, strict=True)
     llm_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+
+class LLMConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    base_url: str
+    api_key: SecretStr
+    model: str = Field(min_length=1)
+    timeout_sec: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    json_mode: Literal["json_object", "json_schema", "prompt_only"] = "json_object"
+    max_tokens: int = Field(default=1024, gt=0, strict=True)
+
+
+class PermissionPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    require_l1_approval: bool = False
+
+
+class SandboxConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    workspace_root: Path = Path("workspaces")
+    max_read_bytes: int = Field(default=16384, gt=0, strict=True)
+    max_write_bytes: int = Field(default=1048576, gt=0, strict=True)
+    max_dir_entries: int = Field(default=200, gt=0, strict=True)
+    max_output_chars: int = Field(default=4000, gt=0, le=4000, strict=True)
