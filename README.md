@@ -30,7 +30,9 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 .\.venv\Scripts\python.exe -m mini_agent_os.shell --mock --db demo.db --workspace workspaces/demo
 ```
 
-在新数据库上依次试用下面的命令。已有数据库请将示例中的 1 换成实际 PID。
+在新数据库上依次试用下面的命令。已有数据库请将示例中的 1 换成实际 PID。看到 `Submitted PID` 就表示提交成功，等待审批时无需再次提交。
+
+终端一次收到多行粘贴时，按行解析。首条命令执行后，`ps`、`show`、`logs`、`top` 和 `help` 会依次执行，其他后续命令预填到提示符，按回车执行。编辑预填命令、按 Ctrl+C 取消输入或遇到错误会丢弃后续行。引号内的换行保留为正文。
 
 ```text
 submit "演示审批与人工回复" --priority 3 --budget 5000 --max-steps 8
@@ -42,10 +44,9 @@ top
 ```text
 ps --active
 show 1
-approve 1
 ```
 
-也可以用 `reject 1 "跳过执行"` 拒绝。Mock 脚本在两种情况下都会继续提问。等到提示需要回复时，输入以下命令。
+确认代码后输入 `approve 1`，也可以用 `reject 1 "跳过执行"` 拒绝。审批后工具会在后台运行。Mock 脚本在两种情况下都会继续提问。等到出现 `waiting for your reply` 后再发送回答。
 
 ```text
 show 1

@@ -10,6 +10,26 @@ from mini_agent_os.kernel.core import Kernel
 from mini_agent_os.shell import render
 
 
+def split_commands(text: str) -> list[str]:
+    """Split pasted lines before shlex consumes newlines, preserving quoted text."""
+    lines = []
+    pending = ""
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        pending += line
+        try:
+            words = shlex.split(pending)
+        except ValueError:
+            # A quoted goal or reply may continue on the next line.
+            pending += "\n"
+            continue
+        if words:
+            lines.append(pending)
+        pending = ""
+    if pending:
+        raise ValueError("Incomplete quote or escape in input")
+    return lines
+
+
 class Parser(argparse.ArgumentParser):
     def __init__(self, **kwargs):
         super().__init__(add_help=False, allow_abbrev=False, **kwargs)
@@ -59,12 +79,14 @@ class ShellController:
         self.parser = command_parser()
         self.exiting = False
         self.top_requested = False
+        self.failed = False
 
     async def snapshot(self) -> RenderableType:
         return render.processes(await self.kernel.storage.list_processes(), top=True)
 
     async def handle(self, line: str) -> RenderableType:
         self.top_requested = False
+        self.failed = False
         try:
             words = shlex.split(line)
             if not words:
@@ -72,6 +94,7 @@ class ShellController:
             args = self.parser.parse_args(words)
             return await self._dispatch(args)
         except (ValueError, KeyError, OverflowError) as exc:
+            self.failed = True
             return Text(f"Error - {render.clean(str(exc))}", style="red")
 
     async def execute(self, line: str, *, width: int = 120) -> str:

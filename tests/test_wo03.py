@@ -15,8 +15,8 @@ from mini_agent_os.drivers.storage import SQLiteStorage
 from mini_agent_os.kernel.acb import InvalidStateTransitionError, ProcessStatus as S, SyscallRequest
 from mini_agent_os.kernel.core import Kernel
 from mini_agent_os.kernel.syscall import PermissionLevel, SyscallArgs, SyscallGateway, SyscallSpec
-from mini_agent_os.shell.cli import live_top
-from mini_agent_os.shell.commands import ShellController
+from mini_agent_os.shell.cli import interact, live_top
+from mini_agent_os.shell.commands import ShellController, split_commands
 from mini_agent_os.shell.render import notification
 from mini_agent_os.syscalls.exec_py import PythonSandbox
 from mini_agent_os.syscalls.fs import FileSandbox
@@ -322,3 +322,46 @@ async def test_module_entrypoint_with_redirected_input(tmp_path):
             proc.kill()
             await proc.wait()
     db.rename(tmp_path / "closed.db")
+
+
+async def test_multiline_paste_preserves_approval_and_reply_prompts(launch, monkeypatch):
+    kernel, _ = await launch([EXEC, ASK, EXIT])
+    output = StringIO()
+    prompts = []
+
+    async def top(controller, console):
+        await kernel.run_until_idle()
+        console.print(await controller.snapshot())
+
+    monkeypatch.setattr("mini_agent_os.shell.cli.live_top", top)
+
+    class Session:
+        async def prompt_async(self, prompt, *, default):
+            prompts.append(default)
+            if len(prompts) == 1:
+                return 'submit "演示人工审批" --budget 5000\r\ntop\r\n'
+            if len(prompts) == 2:
+                assert "WAITING_HUMAN" in output.getvalue()
+                return 'ps\nshow 1\napprove 1\nreply 1 "同意"\nlogs 1 --tail 50'
+            if len(prompts) == 3:
+                assert "Python source" in output.getvalue()
+                assert (await kernel.storage.get_process(1)).status == S.WAITING_HUMAN
+                return default
+            if len(prompts) == 4:
+                await kernel.run_until_idle()
+                assert "Choose a name?" in (await kernel.storage.get_process(1)).pending_syscall_json
+                return default
+            await kernel.run_until_idle()
+            return "exit"
+
+    await interact(kernel, Console(file=output, width=120), Session())
+    assert prompts == ["", "", "approve 1", 'reply 1 "同意"', ""]
+    assert "Error" not in output.getvalue()
+    assert "HUMAN_REPLY" in output.getvalue()
+    assert (await kernel.storage.get_process(1)).status == S.TERMINATED
+
+
+def test_paste_does_not_split_quoted_goals_or_run_unfinished_input():
+    assert split_commands('submit "first\nkill 1\nlast"\n\nps') == ['submit "first\nkill 1\nlast"', "ps"]
+    with pytest.raises(ValueError):
+        split_commands('submit "unfinished\napprove 1')

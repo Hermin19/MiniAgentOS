@@ -1,8 +1,10 @@
 """Async terminal and composition root for MiniAgentOS."""
 import argparse
 import asyncio
+import shlex
 import signal
 import sys
+from collections import deque
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -22,7 +24,7 @@ from mini_agent_os.kernel.acb import SyscallRequest
 from mini_agent_os.kernel.core import Kernel
 from mini_agent_os.kernel.syscall import SyscallGateway
 from mini_agent_os.shell import render
-from mini_agent_os.shell.commands import ShellController
+from mini_agent_os.shell.commands import ShellController, split_commands
 from mini_agent_os.syscalls.exec_py import PythonSandbox
 from mini_agent_os.syscalls.fs import FileSandbox
 
@@ -91,11 +93,34 @@ async def interact(kernel: Kernel, console: Console, session: PromptSession | No
                 print(line, flush=True)
 
     unsubscribe = kernel.on_event(notify)
+    pending: deque[str] = deque()
     try:
         while not controller.exiting:
             try:
-                line = await session.prompt_async("agent-os> ") if session else await read_pipe()
+                if not session:
+                    line = await read_pipe()
+                elif pending and shlex.split(pending[0])[0] in {"ps", "show", "logs", "top", "help"}:
+                    line = pending.popleft()
+                else:
+                    # Pasted follow-up actions stay editable. In particular, let
+                    # the operator inspect show output before approving a tool.
+                    default = pending.popleft() if pending else ""
+                    if default and shlex.split(default)[0] == "reply":
+                        console.print("Wait for 'waiting for your reply' before pressing Enter.")
+                    text = await session.prompt_async("agent-os> ", default=default)
+                    if default and text != default:
+                        pending.clear()
+                    lines = split_commands(text)
+                    if not lines:
+                        continue
+                    line = lines[0]
+                    pending.extendleft(reversed(lines[1:]))
             except KeyboardInterrupt:
+                pending.clear()
+                continue
+            except ValueError as exc:
+                pending.clear()
+                console.print(f"Error - {exc}", style="red", markup=False)
                 continue
             except EOFError:
                 break
@@ -112,6 +137,9 @@ async def interact(kernel: Kernel, console: Console, session: PromptSession | No
                     deferred.clear()
             else:
                 console.print(output)
+            if controller.failed and pending:
+                pending.clear()
+                console.print("Skipped remaining pasted commands.", style="yellow")
     finally:
         unsubscribe()
         kernel.stop()
