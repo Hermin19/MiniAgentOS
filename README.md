@@ -1,4 +1,4 @@
-# MiniAgentOS · Work Orders 01–04
+# MiniAgentOS · Work Orders 01–05
 
 面向课设的单机 Agent 微内核。支持协作式调度、SQLite 检查点、人工审批、权限网关、父子进程协作、IPC 邮箱与上下文换页。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
 
@@ -23,6 +23,16 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 ```
 
 无需激活虚拟环境。测试使用临时目录，演示也使用临时磁盘数据库，结束后自动清理。演示展示三个进程轮转、预算超限、人工挂起，以及新内核接续人工回复。
+
+## WO05 Web 控制台
+
+从 WO04 升级时，用现有虚拟环境执行上面的安装命令更新依赖。在项目目录启动离线审批演示。
+
+```powershell
+.\.venv\Scripts\python.exe -m mini_agent_os.web --mock --db demo.db --workspace workspaces/demo
+```
+
+打开 [MiniAgentOS Console](http://127.0.0.1:8000/)，点击 **Submit Task** 提交任务。选中等待人工介入的进程，核对源码后批准或拒绝，再回复问题。输入 Ctrl+C 停止服务。加上 `--team` 并换用独立数据库即可演示父子协作。完整命令和验收结果见 [WO05 验收记录](docs/ACCEPTANCE.md#wo05)。
 
 ## WO03 管理终端
 
@@ -77,7 +87,7 @@ reply 1 "课堂演示"
 
 ### 凭据与仓库
 
-Coder 负责测试和本地 Git 提交，用户在 PyCharm 中推送到 GitHub 的 `origin`。模型 API Key 仅保存在本地环境变量或被 Git 忽略的 `.env` 文件中。普通演示、离线测试与 `shell --mock` 无需真实模型。运行 `demo_live` 或真实模型 Shell 会调用配置的服务。
+Coder 负责测试和本地 Git 提交，用户在 PyCharm 中推送到 GitHub 的 `origin`。模型 API Key 仅保存在本地环境变量或被 Git 忽略的 `.env` 文件中。普通演示、离线测试与 `--mock` 模式无需真实模型。运行 `demo_live`、真实模型 Shell 或真实模型 Web 控制台会调用配置的服务。
 
 ## 目录
 
@@ -87,6 +97,11 @@ mini_agent_os/
   config.py
   demo.py
   demo_live.py       # 显式运行的真实模型演示
+  runtime.py         # Shell 和 Web 共用的运行模式、模型与工具注册
+  web/
+    app.py           # FastAPI、REST 与 SSE
+    __main__.py      # python -m mini_agent_os.web
+    static/          # 离线页面、样式、脚本、图标
   kernel/
     acb.py           # 冻结的 Pydantic 模型、状态转移表
     ports.py         # LLM 抽象、响应模型、存储协议
@@ -113,6 +128,7 @@ tests/
   test_wo02.py
   test_wo03.py
   test_wo04.py
+  test_wo05_web.py
   crash_worker.py    # 强制终止测试使用的独立解释器
 ```
 

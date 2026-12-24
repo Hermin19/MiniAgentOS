@@ -6,7 +6,6 @@ import signal
 import sys
 from collections import deque
 from contextlib import nullcontext
-from pathlib import Path
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import create_app_session
@@ -15,32 +14,10 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.live import Live
 
-from mini_agent_os.config import KernelConfig, MemoryConfig, SandboxConfig
-from mini_agent_os.demo_live import live_config
-from mini_agent_os.drivers.llm import LLMResponse, MockLLMDriver, TeamDemoDriver
-from mini_agent_os.drivers.openai_llm import OpenAICompatibleDriver
-from mini_agent_os.drivers.storage import SQLiteStorage
-from mini_agent_os.kernel.acb import SyscallRequest
 from mini_agent_os.kernel.core import Kernel
-from mini_agent_os.kernel.syscall import SyscallGateway
+from mini_agent_os.runtime import add_runtime_arguments, build_kernel, close_driver, runtime_mode
 from mini_agent_os.shell import render
 from mini_agent_os.shell.commands import ShellController, split_commands
-from mini_agent_os.syscalls.exec_py import PythonSandbox
-from mini_agent_os.syscalls.fs import FileSandbox
-from mini_agent_os.syscalls.ipc import register_ipc
-from mini_agent_os.syscalls.memory import register_memory
-
-
-def mock_driver() -> MockLLMDriver:
-    def call(name: str, **args: str) -> LLMResponse:
-        return LLMResponse(request=SyscallRequest(syscall=name, args=args), tokens_used=100)
-
-    return MockLLMDriver(default_script=[
-        call("sys_noop"),
-        call("sys_exec_py", code="print('Hello from MiniAgentOS')"),
-        call("sys_ask_human", question="What should we call this demo?"),
-        call("sys_exit", result="Mock demo complete"),
-    ], delay=0.5)
 
 
 async def live_top(controller: ShellController, console: Console) -> None:
@@ -177,40 +154,21 @@ async def start(args: argparse.Namespace) -> None:
     # through prompt_toolkit's stdout proxy while the user is editing a line.
     console = Console(file=sys.stdout)
     session = PromptSession() if sys.stdin.isatty() and sys.stdout.isatty() else None
-    config = None if args.mock else live_config(args.env_file)
-    gateway = SyscallGateway()
-    files = FileSandbox(SandboxConfig(workspace_root=args.workspace))
-    files.register(gateway)
-    PythonSandbox(files).register(gateway)
-    register_ipc(gateway)
-    register_memory(gateway)
-    if config:
-        driver, mode = OpenAICompatibleDriver(config), config.model
-    elif args.team:
-        driver, mode = TeamDemoDriver(), "mock team"
-    else:
-        driver, mode = mock_driver(), "mock"
+    kernel = build_kernel(args)
     try:
-        memory = MemoryConfig(page_out_threshold_tokens=200) if args.team else MemoryConfig()
-        settings = KernelConfig(database_path=args.db, memory=memory,
-                                llm_timeout_seconds=config.timeout_sec + 5 if config else 30)
-        kernel = Kernel(SQLiteStorage(args.db), driver, settings, gateway=gateway)
+        mode = runtime_mode(kernel)
+        if mode == "live":
+            mode = kernel.llm_driver.config.model
         console.print(f"MiniAgentOS   |   {mode}   |   {args.db}   |   help for commands",
                       style="bold cyan", markup=False)
         await run_shell(kernel, console, session)
     finally:
-        if isinstance(driver, OpenAICompatibleDriver):
-            await driver.close()
+        await close_driver(kernel)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="MiniAgentOS management shell")
-    parser.add_argument("--db", type=Path, default=Path("mini_agent_os.db"))
-    parser.add_argument("--workspace", type=Path, default=Path("workspaces"))
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument("--mock", action="store_true", help="Run the offline four-step script")
-    parser.add_argument("--team", action="store_true", help="Use --mock with two workers and 200-token paging")
-    source.add_argument("--env-file", type=Path, help="Load live model settings from a local file")
+    add_runtime_arguments(parser)
     args = parser.parse_args()
     if args.team and not args.mock:
         parser.error("--team requires --mock")

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MiniAgentOS Console</title>
+  <link rel="icon" href="/static/mark.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <h1><img src="/static/mark.svg" width="34" height="34" alt="">MiniAgentOS <span>Console</span></h1>
+      <span class="mode" id="mode">…</span>
+      <span class="db"><i data-icon="database"></i><span id="database"></span></span>
+      <span id="connection" role="status">Connecting</span>
+      <button class="primary" id="submit-task"><i data-icon="plus"></i>Submit Task</button>
+    </div>
+  </header>
+  <main>
+    <div id="notice" role="alert" hidden></div>
+    <section class="metrics" aria-label="System overview">
+      <article class="blue">
+        <div><h3>Active processes</h3><strong id="active">–</strong><small id="running"></small></div>
+        <i data-icon="activity"></i>
+      </article>
+      <article class="amber" id="attention">
+        <div><h3>Awaiting human</h3><strong id="waiting">–</strong><small id="waiting-label"></small></div>
+        <i data-icon="human"></i>
+      </article>
+      <article class="green">
+        <div><h3>Completed <span>/</span> Killed</h3><strong id="completed">–</strong>
+          <span class="slash">/</span><strong id="killed">–</strong></div>
+        <i data-icon="check"></i>
+      </article>
+      <article class="violet">
+        <div><h3>Token usage</h3><strong id="tokens">–</strong><small>total</small></div>
+        <i data-icon="layers"></i>
+      </article>
+    </section>
+    <div class="workspace">
+      <section class="panel monitor">
+        <div class="heading">
+          <h2><i data-icon="process"></i>Process Table <span class="count" id="count">0</span></h2>
+          <div class="tabs" aria-label="Process filter">
+            <button aria-pressed="true" id="all-filter">All</button>
+            <button aria-pressed="false" id="active-filter">Active</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>PID</th><th>PPID</th><th>Goal</th><th>Status</th><th>Prio</th><th>Steps</th><th>Token budget</th><th aria-label="Actions"></th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <div id="empty" class="empty" hidden>
+          <img src="/static/idle.svg" alt="" width="208" height="98">
+          <h3 id="empty-title">No processes yet</h3>
+          <p id="empty-message">Submit a task to see it run here.</p>
+          <button id="empty-action" class="secondary">Submit Task</button>
+        </div>
+        <div class="panel-footer"><span id="total"></span><span>Sorted by PID ↑</span></div>
+      </section>
+      <aside class="panel inspector">
+        <div class="heading">
+          <h2><i data-icon="inspect"></i>Process Inspector</h2>
+          <span id="pid"></span>
+        </div>
+        <div class="empty" id="no-selection">
+          <i data-icon="pointer"></i>
+          <h3>Select a process</h3>
+          <p>Choose a row to inspect its details,<br>requests and event history.</p>
+        </div>
+        <div id="inspection" hidden>
+          <section id="review" hidden></section>
+          <div id="metadata"></div>
+          <div class="timeline">
+            <h3><i data-icon="history"></i>Event timeline</h3>
+            <ol id="history"></ol>
+          </div>
+        </div>
+      </aside>
+    </div>
+    <section class="stream">
+      <button id="toggle-stream" aria-expanded="true" aria-controls="feed">
+        <i data-icon="terminal"></i>Live Kernel Stream<span id="stream-count">0 / 30</span>
+        <span class="live-label">LIVE</span><i data-icon="chevron"></i>
+      </button>
+      <div id="feed" role="log" tabindex="0" aria-label="Latest kernel events">
+        <span class="idle-line">Waiting for kernel events…</span>
+      </div>
+    </section>
+  </main>
+  <dialog id="submit-dialog" aria-labelledby="dialog-heading">
+    <form id="task-form">
+      <div class="heading">
+        <h2 id="dialog-heading"><i data-icon="plus"></i>Submit Task</h2>
+        <button type="button" data-close aria-label="Close"><i data-icon="close"></i></button>
+      </div>
+      <div class="fields">
+        <label>Goal<textarea name="goal" rows="4" placeholder="Describe what the agent should do…" required autofocus></textarea></label>
+        <div class="limits">
+          <label>Priority<input name="priority" type="number" min="0" value="5" required></label>
+          <label>Token budget<input name="token_budget" type="number" min="0" value="5000" required></label>
+          <label>Max steps<input name="max_steps" type="number" min="0" value="20" required></label>
+        </div>
+        <p id="mode-note"></p>
+        <div role="alert" class="error"></div>
+      </div>
+      <footer><button type="button" data-close>Cancel</button><button type="submit" class="primary">Submit Task</button></footer>
+    </form>
+  </dialog>
+  <dialog id="kill-dialog" aria-labelledby="kill-heading">
+    <form id="kill-form">
+      <div class="heading"><h2 id="kill-heading">Kill process?</h2></div>
+      <div class="fields"><p id="kill-goal"></p><div role="alert" class="error"></div></div>
+      <footer><button type="button" data-close autofocus>Cancel</button><button class="danger" type="submit">Kill process</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 208 98" fill="none">
+<defs>
+  <pattern id="dots" width="9" height="9" patternUnits="userSpaceOnUse"><circle cx="4.5" cy="4.5" r=".9" fill="#c4d3f7"/></pattern>
+  <linearGradient id="fill" x2="0" y2="1"><stop stop-color="#f6faff"/><stop offset="1" stop-color="#dbe7ff"/></linearGradient>
+</defs>
+<rect x="8" y="10" width="192" height="74" rx="37" fill="url(#dots)"/>
+<g stroke="#a1bffa" stroke-width="1.5">
+  <path d="M104 36v21H37v17m67-17h67v17M104 57v19"/>
+  <rect x="22" y="67" width="30" height="20" rx="4" fill="#f0f5ff"/>
+  <rect x="89" y="67" width="30" height="20" rx="4" fill="#f0f5ff"/>
+  <rect x="156" y="67" width="30" height="20" rx="4" fill="#f0f5ff"/>
+  <circle cx="104" cy="57" r="3" fill="#fff"/>
+</g>
+<g stroke="#5484ee" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="73" y="7" width="62" height="39" rx="6" fill="url(#fill)"/>
+  <path d="M73 17h62M82 12h1m4 0h1m4 0h1M93 25l6 5-6 5m11 0h11M31 77h12m55 0h12m55 0h12"/>
+</g></svg>
