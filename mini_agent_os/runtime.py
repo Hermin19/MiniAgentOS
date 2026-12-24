@@ -10,11 +10,8 @@ from mini_agent_os.drivers.storage import SQLiteStorage
 from mini_agent_os.kernel.acb import SyscallRequest
 from mini_agent_os.kernel.core import Kernel
 from mini_agent_os.kernel.syscall import SyscallGateway
-from mini_agent_os.syscalls.exec_py import PythonSandbox
 from mini_agent_os.syscalls.fs import FileSandbox
-from mini_agent_os.syscalls.ipc import register_ipc
-from mini_agent_os.syscalls.memory import register_memory
-from mini_agent_os.syscalls.sync import register_sync
+from mini_agent_os.syscalls.registry import register_tools
 
 
 def mock_driver() -> MockLLMDriver:
@@ -43,11 +40,8 @@ def build_kernel(args: argparse.Namespace) -> Kernel:
     config = None if args.mock else live_config(args.env_file)
     gateway = SyscallGateway()
     files = FileSandbox(SandboxConfig(workspace_root=args.workspace))
-    files.register(gateway)
-    PythonSandbox(files).register(gateway)
-    register_ipc(gateway)
-    register_memory(gateway)
-    register_sync(gateway)
+    storage = SQLiteStorage(args.db)
+    register_tools(gateway, files, storage)
     memory = MemoryConfig(page_out_threshold_tokens=200) if args.team else MemoryConfig()
     settings = KernelConfig(database_path=args.db, memory=memory,
                             scheduler=SchedulerConfig(max_concurrent_llm=args.max_concurrent_llm),
@@ -58,7 +52,7 @@ def build_kernel(args: argparse.Namespace) -> Kernel:
         driver = TeamDemoDriver()
     else:
         driver = mock_driver()
-    return Kernel(SQLiteStorage(args.db), driver, settings, gateway=gateway)
+    return Kernel(storage, driver, settings, gateway=gateway)
 
 
 def runtime_mode(kernel: Kernel) -> str:

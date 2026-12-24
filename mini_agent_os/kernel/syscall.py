@@ -55,6 +55,7 @@ class SyscallSpec:
     handler: Handler | DatabaseHandler | Callable[[SyscallArgs], Wait]
     kind: CallKind = "io"
     description: str = ""
+    audit: Callable[[dict], Event] | None = None
 
 
 @dataclass(frozen=True)
@@ -130,5 +131,9 @@ class SyscallGateway:
             return {"ok": False, "syscall": call.spec.name, "error": "Permission Denied"}
         except FileNotFoundError:
             return {"ok": False, "syscall": call.spec.name, "error": "File Not Found"}
+        except FileExistsError:
+            return {"ok": False, "syscall": call.spec.name, "error": "FILE_EXISTS"}
+        except (IsADirectoryError, NotADirectoryError):
+            return {"ok": False, "syscall": call.spec.name, "error": "INVALID_PATH_TYPE"}
         except Exception as exc:
             return {"ok": False, "syscall": call.spec.name, "error": f"TOOL_ERROR:{type(exc).__name__}"}

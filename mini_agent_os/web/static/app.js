@@ -284,6 +284,9 @@ function inspect(p) {
     stats.append(stat);
   }
   meta.append(stats);
+  if (p.received_grants) {
+    meta.append(el("div", "Received file grants", "label"), el("p", num(p.received_grants)));
+  }
   if (p.children.length) {
     meta.append(el("div", "Children", "label"));
     for (const child of p.children) {

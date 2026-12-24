@@ -153,6 +153,7 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
         used = sum(p.token_used for p in rows if p.root_pid == root.pid)
         return dict(process_view(process), children=children, tree_token_used=used, tree_token_budget=root.token_budget,
                     events=await kernel.storage.get_events(pid, limit=50),
+                    received_grants=counts["received_grants"],
                     memory_pages_count=counts["memory_pages"], unread_ipc_count=counts["unread_ipc"])
 
     async def control(pid: int, request: Request, action, *args, **kwargs):

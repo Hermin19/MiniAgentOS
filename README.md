@@ -1,4 +1,4 @@
-# MiniAgentOS · Work Orders 01–06
+# MiniAgentOS · Work Orders 01–07
 
 面向课设的单机 Agent 微内核。支持协作式调度、SQLite 检查点、人工审批、权限网关、父子进程协作、IPC 邮箱与上下文换页。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
 
@@ -23,6 +23,18 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 ```
 
 无需激活虚拟环境。测试使用临时目录，演示也使用临时磁盘数据库，结束后自动清理。演示展示三个进程轮转、预算超限、人工挂起，以及新内核接续人工回复。
+
+## WO07 工作区工具和文件交付
+
+Shell、Web 和 `demo_live` 共用 27 个系统调用。新增目录创建、递归 glob 搜索、grep、精确编辑、单文件多段 Unified Diff、时间和资源查询，以及按 PID 授权的文件交付。小文本可直接预览，大文件用 `sys_import_shared_file` 复制到接收方工作区，无需把文件内容发给模型。详见 [WO07 验收记录](docs/ACCEPTANCE.md#wo07)。
+
+**何时使用真实 API？** `--mock` 和 `--mock --team` 只执行固定脚本，显示模拟 Token。提交的目标文本不会改变脚本。去掉 `--mock` 并设置真实模型环境变量或指定 `--env-file .env` 后，调度器执行新任务或恢复旧任务时才会发起模型推理。不同模式请使用不同的数据库和工作目录。
+
+以下离线实验让子进程生成 CSV 和二进制文件，父进程重启后读取、导入，第三方 PID 尝试使用同一授权：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_wo07_tools.py -k child_delivery
+```
 
 ## WO06 同步与并发演示
 
@@ -127,7 +139,11 @@ mini_agent_os/
     llm.py           # MockLLM，重导出 BaseLLMDriver / LLMResponse
     openai_llm.py    # AsyncOpenAI 驱动、三种 JSON 模式、容错解析
   syscalls/
-    fs.py            # PID 目录内的文件工具
+    registry.py      # Shell、Web 和真实模型演示共用的工具注册
+    fs.py            # PID 目录内的读写、检索、编辑和原子替换
+    _patch.py        # 单文件 Unified Diff 校验与应用
+    file_share.py    # 跨 PID 只读授权、预览与二进制导入
+    runtime_info.py  # UTC 时间和调用者资源快照
     exec_py.py       # 经审批的 Python 子进程、环境过滤、超时清理
     ipc.py           # 进程派生、直接子进程和邮箱
     sync.py          # 等子进程、等邮件和睡眠
@@ -144,6 +160,7 @@ tests/
   test_wo04.py
   test_wo05_web.py
   test_wo06_sync.py
+  test_wo07_tools.py
   crash_worker.py    # 强制终止测试使用的独立解释器
 ```
 
@@ -195,7 +212,7 @@ asyncio.run(main())
 
 ## 持久化边界
 
-数据库自动建立 `processes`、`messages`、`memory_pages`、`ipc_messages`，以及 `memory_pages_fts` 与插入/更新/删除同步触发器。使用 WAL、FULL synchronous 和外键约束。FTS5 不可用时启动明确失败，不静默省略。
+数据库自动建立 `processes`、`messages`、`memory_pages`、`ipc_messages`、`kernel_events`、`file_grants`，以及 `memory_pages_fts` 与插入/更新/删除同步触发器。使用 WAL、FULL synchronous 和外键约束。FTS5 不可用时启动明确失败，不静默省略。
 
 每个 step 先持久化 `RUNNING`，收到响应后把 ACB、计数、输出消息和挂起指令放在同一事务中提交。任一消息写入失败会回滚整个检查点。IPC 读写和子进程创建与调用方的结果检查点一同提交。归档、换出标记和换页事件也在同一事务内完成。
 
@@ -251,16 +268,11 @@ WO03 验收见 `tests/test_wo03.py`，覆盖命令、四种非终态强杀、并
 from mini_agent_os.config import PermissionPolicy, SandboxConfig
 from mini_agent_os.kernel.syscall import SyscallGateway
 from mini_agent_os.syscalls.fs import FileSandbox
-from mini_agent_os.syscalls.exec_py import PythonSandbox
-from mini_agent_os.syscalls.ipc import register_ipc
-from mini_agent_os.syscalls.sync import register_sync
+from mini_agent_os.syscalls.registry import register_tools
 
 gateway = SyscallGateway(PermissionPolicy(require_l1_approval=False))
 files = FileSandbox(SandboxConfig(workspace_root="workspaces"))
-files.register(gateway)
-PythonSandbox(files).register(gateway)
-register_ipc(gateway)
-register_sync(gateway)
+register_tools(gateway, files, storage)
 kernel = Kernel(storage, driver, gateway=gateway)
 ```
 
@@ -268,7 +280,9 @@ kernel = Kernel(storage, driver, gateway=gateway)
 | --- | --- | --- |
 | L0 | `sys_noop`、`sys_exit`、`sys_read_file`、`sys_list_dir`、`sys_list_children`、`sys_read_msg`、`sys_recall_memory` | 自动执行 |
 | L0 | `sys_wait_child`、`sys_wait_msg`、`sys_sleep` | 由内核检查条件与定时唤醒 |
+| L0 | `sys_search_file`、`sys_grep`、`sys_get_time`、`sys_get_process_info`、`sys_list_shared_files`、`sys_read_shared_file` | 自动执行，读取共享文件时检查接收方授权 |
 | L1 | `sys_write_file`、`sys_spawn`、`sys_send_msg` | 默认放行，可用 `require_l1_approval=True` 要求审批 |
+| L1 | `sys_mkdir`、`sys_edit_file`、`sys_apply_patch`、`sys_share_file`、`sys_import_shared_file` | 同上，导入默认不覆盖已有文件 |
 | L2 | `sys_delete_file`、`sys_exec_py`、`sys_ask_human` | 总是挂起，前两项审批执行，最后一项等待人类回复 |
 
 文件工具拒绝绝对路径、盘符相对路径、UNC、`..`、Windows ADS/保留设备名，以及解析后位于 PID 目录外的链接；根 PID 目录本身也不允许被链接替换。读取默认最多 16 KiB，写入最多 1 MiB，目录列表最多 200 项。

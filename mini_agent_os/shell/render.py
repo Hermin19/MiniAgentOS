@@ -55,7 +55,7 @@ def processes(rows: list[ACB], *, active: bool = False, top: bool = False) -> Ta
     return table
 
 
-def details(p: ACB, *, memory_pages: int = 0, unread_ipc: int = 0) -> Group:
+def details(p: ACB, *, memory_pages: int = 0, unread_ipc: int = 0, received_grants: int = 0) -> Group:
     fields = Table.grid(padding=(0, 2))
     fields.add_column(style="cyan")
     fields.add_column(overflow="fold")
@@ -65,6 +65,7 @@ def details(p: ACB, *, memory_pages: int = 0, unread_ipc: int = 0) -> Group:
                                      style=COLORS[p.status] if key == "status" else ""))
     fields.add_row("memory_pages", str(memory_pages))
     fields.add_row("unread_ipc", str(unread_ipc))
+    fields.add_row("received_grants", str(received_grants))
     if not p.pending_syscall_json:
         return Group(fields)
     payload = json.loads(p.pending_syscall_json)

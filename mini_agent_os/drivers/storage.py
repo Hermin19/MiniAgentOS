@@ -99,6 +99,15 @@ CREATE TABLE IF NOT EXISTS ipc_messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ipc_inbox ON ipc_messages(to_pid, is_read, id);
+CREATE TABLE IF NOT EXISTS file_grants (
+    grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_pid INTEGER NOT NULL REFERENCES processes(pid),
+    target_pid INTEGER NOT NULL REFERENCES processes(pid) CHECK(target_pid <> owner_pid),
+    rel_path TEXT NOT NULL,
+    permission TEXT NOT NULL CHECK(permission = 'read'),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS grants_target ON file_grants(target_pid, grant_id);
 """
 
 
@@ -230,11 +239,14 @@ class SQLiteStorage:
 
     async def process_counts(self, pid: int) -> dict:
         async with self._lock:
+            return await _counts(self._db(), pid)
+
+    async def get_file_grant(self, target_pid: int, grant_id: int) -> dict | None:
+        async with self._lock:
             rows = await _rows(self._db(), """
-                SELECT (SELECT count(*) FROM memory_pages WHERE pid=?) AS memory_pages,
-                       (SELECT count(*) FROM ipc_messages WHERE to_pid=? AND is_read=0) AS unread_ipc
-            """, pid, pid)
-            return rows[0]
+                SELECT * FROM file_grants WHERE target_pid=? AND grant_id=? AND permission='read'
+            """, target_pid, grant_id)
+            return rows[0] if rows else None
 
     async def archive_page(self, pid: int, messages: list[dict], summary: str) -> Event:
         ids = [m["id"] for m in messages]
@@ -290,6 +302,15 @@ class SQLiteStorage:
 async def _rows(conn: aiosqlite.Connection, sql: str, *params) -> list[dict]:
     async with conn.execute(sql, params) as cursor:
         return [dict(row) for row in await cursor.fetchall()]
+
+
+async def _counts(conn: aiosqlite.Connection, pid: int) -> dict:
+    rows = await _rows(conn, """
+        SELECT (SELECT count(*) FROM memory_pages WHERE pid=?) AS memory_pages,
+               (SELECT count(*) FROM ipc_messages WHERE to_pid=? AND is_read=0) AS unread_ipc,
+               (SELECT count(*) FROM file_grants WHERE target_pid=?) AS received_grants
+    """, pid, pid, pid)
+    return rows[0]
 
 
 class SQLiteTransaction:
@@ -367,6 +388,25 @@ class SQLiteTransaction:
             FROM processes WHERE root_pid=?
         """, root_pid, root_pid)
         return rows[0]["remaining"]
+
+    async def process_counts(self, pid: int) -> dict:
+        return await _counts(self.conn, pid)
+
+    async def grant_file(self, owner_pid: int, target_pid: int, rel_path: str) -> dict | None:
+        async with self.conn.execute("""
+            INSERT INTO file_grants(owner_pid, target_pid, rel_path, permission, created_at)
+            SELECT ?, pid, ?, 'read', ? FROM processes WHERE pid=? AND pid<>?
+        """, (owner_pid, rel_path, utc_now(), target_pid, owner_pid)) as cursor:
+            if not cursor.rowcount:
+                return None
+            return {"grant_id": cursor.lastrowid, "owner_pid": owner_pid, "target_pid": target_pid,
+                    "rel_path": rel_path, "permission": "read"}
+
+    async def list_file_grants(self, target_pid: int) -> list[dict]:
+        return await _rows(self.conn, """
+            SELECT grant_id, owner_pid, rel_path, permission, created_at
+            FROM file_grants WHERE target_pid=? ORDER BY grant_id
+        """, target_pid)
 
     async def spawn_limits(self, pid: int) -> tuple[int, int]:
         rows = await _rows(self.conn, """

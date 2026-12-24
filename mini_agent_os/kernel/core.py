@@ -339,12 +339,13 @@ class Kernel:
                 await self._database_call(before, call, approved)
             return
         output = await self.gateway.execute(pid, call, approved=approved)
+        audit = (call.spec.audit(output),) if output["ok"] and call.spec.audit else ()
         async with self._control_lock:
             acb = await self.storage.get_process(pid)
             if acb.status != S.WAITING_IO:
                 return
             await self._save(acb, acb.transition(S.READY, pending_syscall_json=None),
-                             result_event(output), messages=[observation(output)])
+                             *audit, result_event(output), messages=[observation(output)])
 
     async def _database_call(self, before: ACB, call: PreparedCall, approved: bool) -> None:
         # A crash must not consume a letter or create a child without also
