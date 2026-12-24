@@ -12,6 +12,7 @@ from mini_agent_os.kernel.acb import ACB, ProcessStatus as S
 COLORS = {
     S.READY: "cyan", S.RUNNING: "bold green", S.WAITING_IO: "blue",
     S.WAITING_HUMAN: "bold yellow", S.TERMINATED: "green", S.KILLED: "bold red",
+    S.PAUSED: "yellow", S.SLEEPING: "bright_blue", S.WAITING_CHILD: "magenta", S.WAITING_MSG: "bright_cyan",
 }
 HELP = """MiniAgentOS   |   commands
   submit "goal" [--priority N] [--budget N] [--max-steps N]
@@ -22,6 +23,9 @@ HELP = """MiniAgentOS   |   commands
   reject PID [reason]    Refuse the pending tool
   reply PID "text"       Answer a human question
   kill PID               Stop a process
+  pause PID              Pause now or after the current step
+  resume PID             Requeue a paused process
+  kill-tree PID          Stop a process and its active descendants
   logs PID [--tail N]    Latest events in time order (default 20)
   help                   Show commands
   exit / quit            Stop the kernel and close the database"""
@@ -44,7 +48,8 @@ def processes(rows: list[ACB], *, active: bool = False, top: bool = False) -> Ta
     table.add_column("Goal", ratio=1, overflow="ellipsis", no_wrap=True, min_width=4)
     for p in live if active else rows:
         pending = json.loads(p.pending_syscall_json)["syscall"] if p.pending_syscall_json else "-"
-        table.add_row(str(p.pid), str(p.parent_pid or "-"), Text(p.status.value, COLORS[p.status]), str(p.priority),
+        status = p.status.value + ("*" if p.pause_requested else "")
+        table.add_row(str(p.pid), str(p.parent_pid or "-"), Text(status, COLORS[p.status]), str(p.priority),
                       f"{p.step_count}/{p.max_steps}", f"{p.token_used}/{p.token_budget}",
                       Text(clean(pending)), Text(clean(p.goal).replace("\n", " ")))
     return table

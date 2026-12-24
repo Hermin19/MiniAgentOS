@@ -61,7 +61,7 @@ def command_parser() -> Parser:
     submit.add_argument("--budget", type=number)
     submit.add_argument("--max-steps", type=number)
     commands.add_parser("ps").add_argument("--active", action="store_true")
-    for name in ("show", "approve", "reject", "reply", "kill", "logs"):
+    for name in ("show", "approve", "reject", "reply", "kill", "pause", "resume", "kill-tree", "logs"):
         cmd = commands.add_parser(name)
         cmd.add_argument("pid", type=positive)
         if name == "logs":
@@ -147,4 +147,14 @@ class ShellController:
         if cmd == "kill":
             await kernel.kill(pid)
             return Text(f"PID {pid} KILLED", style="bold red")
+        if cmd == "pause":
+            process = await kernel.pause(pid)
+            state = "pause requested" if process.pause_requested else "PAUSED"
+            return Text(f"PID {pid} {state}", style="yellow")
+        if cmd == "resume":
+            await kernel.resume(pid)
+            return Text(f"PID {pid} READY", style="cyan")
+        if cmd == "kill-tree":
+            victims = await kernel.kill_tree(pid)
+            return Text(f"KILLED subtree PIDs {', '.join(map(str, victims))}", style="bold red")
         raise ValueError("Unknown command")

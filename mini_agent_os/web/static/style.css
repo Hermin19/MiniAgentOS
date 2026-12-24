@@ -75,6 +75,17 @@ tbody .selected,tbody .selected:hover{background:#edf4ff}
 .RUNNING{color:#1d58c6;background:#deebff}
 .WAITING_IO{color:#743ab5;background:#f1e7ff}
 .WAITING_HUMAN{color:#965400;background:#ffedc3}
+.WAITING_CHILD{color:#813578;background:#f9e2f5}
+.WAITING_MSG{color:#096571;background:#d8f3f5}
+.SLEEPING{color:#315297;background:#e0eaff}
+.PAUSED{color:#5d4d2d;background:#efe9db}
+.controls{display:flex;gap:8px;margin-top:12px}
+.pause,.controls .kill{font-size:12px;padding:6px 9px;vertical-align:middle}
+.pause{color:#244cb2;background:#eaf0ff}
+.pause:hover{background:#ceddfb}
+td .pause{padding:5px 3px;background:transparent}
+td .kill{vertical-align:middle}
+.controls .kill{background:#ffe6eb}
 .TERMINATED{color:#007550;background:#dff7ed}
 .KILLED{color:#bb2941;background:#ffe6eb}
 .kill{color:var(--red);padding:6px;font:600 12px "Segoe UI",sans-serif;gap:4px}

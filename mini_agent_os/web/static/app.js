@@ -11,7 +11,7 @@ const paths = {
   pointer:"M7 7l14 6-6 2-2 6zM5 2V1M2 5H1M3 3 2 2M2 10l2-1M10 2 9 4",
   history:"M3 12a9 9 0 1 0 2-6L3 8m0-5v5h5M12 7v5l3 2",
   terminal:"M4 5l7 7-7 7M13 19h8", chevron:"M6 15l6-6 6 6",
-  stop:"M5 5h14v14H5z", play:"M6 4l13 8-13 8z"
+  stop:"M5 5h14v14H5z", play:"M6 4l13 8-13 8z", pause:"M8 5v14M16 5v14"
 };
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -31,7 +31,7 @@ const terminal = p => ["KILLED", "TERMINATED"].includes(p.status);
 const stamp = value => new Date(value).toLocaleTimeString("en-GB", {hour12:false});
 const statusBadge = status => el("span", status, "status " + status);
 let selected = null, activeOnly = false, processes = [], mode = "", reviewVersion = "";
-let busy = false, queued = false, timer, killTarget, selectionVersion = 0;
+let busy = false, queued = false, timer, killTarget, selectionVersion = 0, sharedBudget = true;
 function notice(message = "") {
   $("notice").textContent = message;
   $("notice").hidden = !message;
@@ -57,8 +57,9 @@ function overview(s) {
   $("database").textContent = s.db_path.split(/[\\/]/).pop();
   $("database").title = s.db_path + "\n" + s.workspace_root;
   const c = s.counts;
-  $("active").textContent = num(c.READY + c.RUNNING + c.WAITING_IO + c.WAITING_HUMAN);
-  $("running").textContent = c.RUNNING + " running";
+  sharedBudget = s.shared_tree_budget;
+  $("active").textContent = num(Object.values(c).reduce((a,b) => a+b, 0) - c.KILLED - c.TERMINATED);
+  $("running").textContent = c.RUNNING + "/" + (s.max_concurrent_llm || 1) + " running";
   $("waiting").textContent = num(c.WAITING_HUMAN);
   $("attention").classList.toggle("alert", c.WAITING_HUMAN > 0);
   $("waiting-label").textContent = c.WAITING_HUMAN ? "needs input" : "pending";
@@ -88,6 +89,35 @@ function select(pid) {
   if (window.matchMedia("(max-width: 1020px)").matches) {
     document.querySelector(".inspector").scrollIntoView({block:"start"});
   }
+}
+function confirmKill(p, tree) {
+  killTarget = "processes/" + p.pid + (tree ? "/kill-tree" : "/kill");
+  $("kill-heading").textContent = tree ? "Kill subtree at PID " + p.pid + "?" : "Kill PID " + p.pid + "?";
+  $("kill-goal").textContent = tree ? "This stops PID " + p.pid + " and all active descendants. " + p.goal : p.goal;
+  $("kill-form").querySelector(".danger").textContent = tree ? "Kill tree" : "Kill process";
+  $("kill-form").querySelector(".error").textContent = "";
+  $("kill-dialog").showModal();
+}
+function pauseButton(p, compact = false) {
+  const resume = p.status === "PAUSED";
+  const label = p.pause_requested ? "Pausing" : resume ? "Resume" : "Pause";
+  const button = el("button", compact ? "" : label, "pause");
+  button.title = label + " PID " + p.pid;
+  button.setAttribute("aria-label", button.title);
+  button.prepend(icon(resume ? "play" : "pause"));
+  button.disabled = p.pause_requested;
+  button.onclick = async event => {
+    event.stopPropagation();
+    button.disabled = true;
+    try {
+      await api("processes/" + p.pid + (resume ? "/resume" : "/pause"), {});
+      await refresh();
+    } catch (error) {
+      notice(error.message);
+      button.disabled = false;
+    }
+  };
+  return button;
 }
 function table() {
   const list = activeOnly ? processes.filter(p => !terminal(p)) : processes;
@@ -121,16 +151,13 @@ function table() {
     progress.value = Math.min(1, ratio);
     budget.append(num(p.token_used) + " / " + num(p.token_budget), progress);
     if (!terminal(p)) {
+      if (p.root_pid != null && p.status !== "WAITING_HUMAN") actions.append(pauseButton(p, true));
       const kill = el("button", "Kill", "kill");
       kill.prepend(icon("stop"));
       kill.setAttribute("aria-label", "Kill PID " + p.pid);
       kill.onclick = event => {
         event.stopPropagation();
-        killTarget = p.pid;
-        $("kill-heading").textContent = "Kill PID " + p.pid + "?";
-        $("kill-goal").textContent = p.goal;
-        $("kill-form").querySelector(".error").textContent = "";
-        $("kill-dialog").showModal();
+        confirmKill(p, false);
       };
       actions.append(kill);
     }
@@ -211,6 +238,17 @@ function review(p) {
     });
   }
 }
+function hasActiveSubtree(p) {
+  if (!terminal(p)) return true;
+  const parents = new Map(processes.map(row => [row.pid, row.parent_pid]));
+  return processes.some(row => {
+    if (terminal(row) || row.root_pid !== p.root_pid) return false;
+    for (let id = row.parent_pid; id; id = parents.get(id)) {
+      if (id === p.pid) return true;
+    }
+    return false;
+  });
+}
 function inspect(p) {
   $("pid").textContent = p ? "PID " + p.pid : "";
   $("no-selection").hidden = !!p;
@@ -220,6 +258,22 @@ function inspect(p) {
   const meta = $("metadata");
   meta.replaceChildren(statusBadge(p.status));
   if (p.parent_pid) meta.append("  Parent ", pidButton(p.parent_pid));
+  const controls = el("div", undefined, "controls");
+  if (p.root_pid != null && !terminal(p) && p.status !== "WAITING_HUMAN") controls.append(pauseButton(p));
+  if (p.root_pid != null && p.children.length && hasActiveSubtree(p)) {
+    const tree = el("button", "Kill tree", "kill");
+    tree.onclick = () => confirmKill(p, true);
+    controls.append(tree);
+  }
+  if (controls.childElementCount) meta.append(controls);
+  if (p.wait_until != null) {
+    const target = p.wait_target_pid ? " · PID " + p.wait_target_pid : "";
+    meta.append(el("div", "Deadline" + target, "label"), el("p", new Date(p.wait_until * 1000).toLocaleString()));
+  }
+  if (sharedBudget && p.tree_token_budget != null) {
+    meta.append(el("div", "Tree budget · root PID " + p.root_pid, "label"),
+                el("p", num(p.tree_token_used) + " / " + num(p.tree_token_budget) + " tokens"));
+  }
   for (const [title, value] of [["Goal", p.goal], ["Result", p.result], ["Error", p.error_reason]]) {
     if (value !== null) meta.append(el("div", title, "label"), el("p", value));
   }
@@ -317,7 +371,7 @@ $("kill-form").onsubmit = e => {
   e.preventDefault();
   const form = e.currentTarget;
   perform(form, form.querySelector(".error"), async () => {
-    await api("processes/" + killTarget + "/kill", {});
+    await api(killTarget, {});
     $("kill-dialog").close();
     await refresh();
   });

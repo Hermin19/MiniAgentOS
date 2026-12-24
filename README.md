@@ -1,4 +1,4 @@
-# MiniAgentOS · Work Orders 01–05
+# MiniAgentOS · Work Orders 01–06
 
 面向课设的单机 Agent 微内核。支持协作式调度、SQLite 检查点、人工审批、权限网关、父子进程协作、IPC 邮箱与上下文换页。可在 Windows / Python 3.10 上离线运行全部测试，无需 API Key。
 
@@ -23,6 +23,18 @@ if (-not (Test-Path .\.venv\Scripts\python.exe)) {
 ```
 
 无需激活虚拟环境。测试使用临时目录，演示也使用临时磁盘数据库，结束后自动清理。演示展示三个进程轮转、预算超限、人工挂起，以及新内核接续人工回复。
+
+## WO06 同步与并发演示
+
+已有 WO05 环境可直接运行。以下命令开启两个推理槽位，使用独立的演示库：
+
+```powershell
+.\.venv\Scripts\python.exe -m mini_agent_os.shell --mock --team --max-concurrent-llm 2 --db sync.db
+```
+
+输入 `submit "collect reports"`，再用 `logs 1 --tail 50` 查看父进程何时等待和唤醒（已有数据库请替换 PID）。`show 1` 可查看结果。Web 启动也支持 `--max-concurrent-llm 2`，检视器会显示整棵树的 Token 用量。
+
+用 `pause PID` 暂停单个进程，`resume PID` 重新入队，`kill-tree PID` 终止该进程及其仍活跃的子孙。推理或 I/O 期间请求暂停，状态后的 `*` 表示等待当前步完成。已在等待消息、子进程或睡眠的任务暂停后取消原等待，恢复时模型收到 `WAIT_INTERRUPTED`。详见 [WO06 验收记录](docs/ACCEPTANCE.md#wo06)。
 
 ## WO05 Web 控制台
 
@@ -105,7 +117,8 @@ mini_agent_os/
   kernel/
     acb.py           # 冻结的 Pydantic 模型、状态转移表
     ports.py         # LLM 抽象、响应模型、存储协议
-    scheduler.py     # 优先级队列、配额检查
+    scheduler.py     # 优先级老化、就绪队列、定时器和配额检查
+    waits.py         # 事务内检查子进程、邮件和超时条件
     core.py          # boot / submit / step / resume / run
     syscall.py       # 注册表、参数模型、L0/L1/L2 权限网关
     memory.py        # 估算、换页、摘要指针与上下文装载
@@ -117,6 +130,7 @@ mini_agent_os/
     fs.py            # PID 目录内的文件工具
     exec_py.py       # 经审批的 Python 子进程、环境过滤、超时清理
     ipc.py           # 进程派生、直接子进程和邮箱
+    sync.py          # 等子进程、等邮件和睡眠
     memory.py        # 按 PID 召回记忆页
   shell/
     commands.py      # 命令解析及无头执行
@@ -129,6 +143,7 @@ tests/
   test_wo03.py
   test_wo04.py
   test_wo05_web.py
+  test_wo06_sync.py
   crash_worker.py    # 强制终止测试使用的独立解释器
 ```
 
@@ -161,7 +176,7 @@ asyncio.run(main())
 ```
 
 `step_once()` 运行一个调度步并返回最新 ACB；没有就绪进程时返回 `None`。
-`run_until_idle()` 推进至就绪队列与在途 I/O 都为空；`WAITING_HUMAN` 算空闲，并不代表任务完成。
+`run_until_idle()` 等待就绪队列、推理、I/O 和定时器全部清空；`WAITING_HUMAN` 与 `PAUSED` 算空闲，并不代表任务完成。
 `run()` 是基于 `asyncio.Event` 的后台循环，新提交与人工回复都会唤醒它；`stop()` 在当前步完成后停止。
 `resume_human(pid, reply_text)` 仅接受由 `sys_ask_human` 引起的 `WAITING_HUMAN`，将回复、状态与 pending 清理一并提交。
 `approve_syscall(pid)` / `reject_syscall(pid, reason="")` 只处理工具权限审批；审批执行不会再次消耗模型步数或 Token。
@@ -169,8 +184,9 @@ asyncio.run(main())
 
 ## 调度和预算语义
 
-- 使用 `(priority, last_run_at, 入队序号)` 排序；数字小的优先级更高，同优先级按最久未运行顺序轮转。严格优先级不保证不同优先级交替；本阶段不实现 aging。`last_run_at` 额外持久化在进程表中，使重启保留排序依据。
-- 同时只有一次模型推理在途，各进程按 step 协作推进；文件操作由工作线程执行，子进程使用异步进程 API。I/O 等待期间继续调度其他 READY 进程；本阶段不实现多路模型并发。
+- 数字越小优先级越高。默认在 READY 队列每等 5 秒，有效优先级数值减 1，最低为 0。同级按 `ready_since`、`last_run_at`、PID 升序选取。每次重新入队开始新一轮老化。
+- `KernelConfig(scheduler=SchedulerConfig(max_concurrent_llm=2))` 可启用双路推理，默认单路。同一 PID 不重复派发。等待 I/O、消息、子进程或定时器期间不占推理槽位。
+- 默认同一 `root_pid` 下所有进程（包括已结束进程）共享根预算，并保留各自的单进程上限。达到根预算时默认级联终止同树非终态任务；已在途推理返回后仍按实际消耗结算，不再放行工具。多路并发可能使总量超出预算。
 - 推理前检查 `token_used >= token_budget` 和 `step_count >= max_steps`，超限不调用模型。
 - 返回后记录本次完整消耗；Token 达到或超过预算立即强杀，且不执行本次 syscall，包括 `sys_exit`。真实模型的调用消耗事前未知，因此预算可能被最后一次推理超出；本实现是步间熔断，不是 API 侧硬 Token 上限。
 - 最后一个允许的 step 可以执行合法 `sys_exit`；其他调用在达到步数上限时强杀，避免无限 noop 或无意义挂起。
@@ -189,6 +205,8 @@ asyncio.run(main())
 - `RUNNING` 重置为 `READY`，从最近的已提交检查点重试推理。
 - `WAITING_IO` 重置为 `READY` 并清空 pending，事务性加入 `IO_INTERRUPTED` 观测，提醒先检查工作目录状态；内核不会自动重放该工具。
 - `WAITING_HUMAN` 原样保留，根据挂起类型调用 `resume_human`、`approve_syscall` 或 `reject_syscall`。
+- `WAITING_CHILD` / `WAITING_MSG` / `SLEEPING` 按原 UTC 截止时间和条件恢复，已到期的立即唤醒。
+- `PAUSED` 保持暂停，直到调用 `resume(pid)`。中断前已请求暂停的推理或 I/O 在恢复时也停入 `PAUSED`。
 - `TERMINATED` / `KILLED` 保持终态，禁止恢复。
 
 这是检查点恢复语义。进程在响应尚未提交时崩溃，推理可能重做，该次未落盘的外部 API 费用也无法仅靠 SQLite 还原。工具可能已产生副作用，但结果尚未提交；恢复观测能提示模型核对状态，不能保证模型不重复调用，也不是 exactly-once。当前每个数据库只支持一个活跃内核实例，不包含多内核协调锁。
@@ -234,17 +252,22 @@ from mini_agent_os.config import PermissionPolicy, SandboxConfig
 from mini_agent_os.kernel.syscall import SyscallGateway
 from mini_agent_os.syscalls.fs import FileSandbox
 from mini_agent_os.syscalls.exec_py import PythonSandbox
+from mini_agent_os.syscalls.ipc import register_ipc
+from mini_agent_os.syscalls.sync import register_sync
 
 gateway = SyscallGateway(PermissionPolicy(require_l1_approval=False))
 files = FileSandbox(SandboxConfig(workspace_root="workspaces"))
 files.register(gateway)
 PythonSandbox(files).register(gateway)
+register_ipc(gateway)
+register_sync(gateway)
 kernel = Kernel(storage, driver, gateway=gateway)
 ```
 
 | 级别 | 调用 | 策略 |
 | --- | --- | --- |
 | L0 | `sys_noop`、`sys_exit`、`sys_read_file`、`sys_list_dir`、`sys_list_children`、`sys_read_msg`、`sys_recall_memory` | 自动执行 |
+| L0 | `sys_wait_child`、`sys_wait_msg`、`sys_sleep` | 由内核检查条件与定时唤醒 |
 | L1 | `sys_write_file`、`sys_spawn`、`sys_send_msg` | 默认放行，可用 `require_l1_approval=True` 要求审批 |
 | L2 | `sys_delete_file`、`sys_exec_py`、`sys_ask_human` | 总是挂起，前两项审批执行，最后一项等待人类回复 |
 

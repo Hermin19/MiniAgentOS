@@ -40,8 +40,12 @@ async def spawn(ctx: CallContext, args: SpawnArgs) -> dict:
     if count >= policy.max_children_per_parent:
         return {"ok": False, "error": "Permission Denied", "reason": "MAX_CHILDREN_PER_PARENT"}
     remaining = max(1, parent.token_budget - parent.token_used)
+    if config.scheduler.shared_tree_budget:
+        remaining = min(remaining, await ctx.tx.tree_remaining(parent.root_pid))
+        if remaining <= 0:
+            return {"ok": False, "error": "QUOTA_EXCEEDED"}
     requested = args.token_budget or policy.default_child_budget or config.default_token_budget
-    child = ACB(pid=0, parent_pid=parent.pid, goal=args.goal,
+    child = ACB(pid=0, parent_pid=parent.pid, goal=args.goal, ready_since=ctx.now,
                 priority=parent.priority if args.priority is None else args.priority,
                 token_budget=min(requested, remaining), max_steps=args.max_steps or config.default_max_steps)
     ctx.child_events = (Event("SUBMIT", f"parent_pid={parent.pid}"),)
@@ -59,6 +63,7 @@ async def send_msg(ctx: CallContext, args: SendArgs) -> dict:
     message_id = await ctx.tx.send_msg(ctx.caller.pid, args.to_pid, args.payload)
     if message_id is None:
         return {"ok": False, "error": "INVALID_RECIPIENT", "to_pid": args.to_pid}
+    ctx.recipient = args.to_pid
     ctx.events.append(Event("IPC_SEND", f"to_pid={args.to_pid} message_id={message_id}"))
     return {"message_id": message_id}
 

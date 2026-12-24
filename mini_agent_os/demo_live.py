@@ -13,6 +13,7 @@ from mini_agent_os.syscalls.exec_py import PythonSandbox
 from mini_agent_os.syscalls.fs import FileSandbox
 from mini_agent_os.syscalls.ipc import register_ipc
 from mini_agent_os.syscalls.memory import register_memory
+from mini_agent_os.syscalls.sync import register_sync
 
 
 def load_env_file(path: Path) -> None:
@@ -48,6 +49,7 @@ async def run_demo(args: argparse.Namespace) -> None:
     PythonSandbox(files).register(gateway)
     register_ipc(gateway)
     register_memory(gateway)
+    register_sync(gateway)
     driver = OpenAICompatibleDriver(llm_config)
     kernel = Kernel(SQLiteStorage(args.db), driver,
                     KernelConfig(llm_timeout_seconds=llm_config.timeout_sec + 5), gateway=gateway)

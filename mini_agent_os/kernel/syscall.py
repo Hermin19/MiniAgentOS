@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from mini_agent_os.config import KernelConfig, PermissionPolicy
 from mini_agent_os.kernel.acb import ACB, SyscallRequest
 from mini_agent_os.kernel.ports import Event, TransactionPort
+from mini_agent_os.kernel.waits import Wait
 
 
 class PermissionLevel(IntEnum):
@@ -37,11 +38,13 @@ class CallContext:
     events: list[Event] = field(default_factory=list)
     child: ACB | None = None
     child_events: tuple[Event, ...] = ()
+    recipient: int | None = None
+    now: float = 0
 
 
 Handler = Callable[[int, BaseModel], Awaitable[dict]]
 DatabaseHandler = Callable[[CallContext, BaseModel], Awaitable[dict]]
-CallKind = Literal["observation", "exit", "human", "io", "database"]
+CallKind = Literal["observation", "exit", "human", "io", "database", "sync"]
 
 
 @dataclass(frozen=True)
@@ -49,7 +52,7 @@ class SyscallSpec:
     name: str
     args_model: type[BaseModel]
     level: PermissionLevel
-    handler: Handler | DatabaseHandler
+    handler: Handler | DatabaseHandler | Callable[[SyscallArgs], Wait]
     kind: CallKind = "io"
     description: str = ""
 
@@ -104,6 +107,11 @@ class SyscallGateway:
         return call.spec.level == PermissionLevel.L2 or (
             call.spec.level == PermissionLevel.L1 and self.policy.require_l1_approval
         )
+
+    def wait_spec(self, call: PreparedCall) -> Wait:
+        if call.spec.kind != "sync" or self.needs_approval(call):
+            raise PermissionError("Invalid wait request")
+        return call.spec.handler(call.args)
 
     async def execute(self, pid: int, call: PreparedCall, *, approved: bool = False,
                       context: CallContext | None = None) -> dict:

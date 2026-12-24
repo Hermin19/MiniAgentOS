@@ -11,13 +11,14 @@ from mini_agent_os.kernel.memory import estimate_tokens
 from mini_agent_os.kernel.ports import Event
 
 
-SCHEMA = """
+PROCESS_TABLE = """
 CREATE TABLE IF NOT EXISTS processes (
     pid INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_pid INTEGER REFERENCES processes(pid),
     goal TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN
-        ('READY','RUNNING','WAITING_IO','WAITING_HUMAN','TERMINATED','KILLED')),
+        ('READY','RUNNING','WAITING_IO','WAITING_HUMAN','TERMINATED','KILLED',
+         'WAITING_CHILD','WAITING_MSG','SLEEPING','PAUSED')),
     priority INTEGER NOT NULL DEFAULT 5 CHECK(priority >= 0),
     token_used INTEGER NOT NULL DEFAULT 0 CHECK(token_used >= 0),
     token_budget INTEGER NOT NULL CHECK(token_budget >= 0),
@@ -30,7 +31,20 @@ CREATE TABLE IF NOT EXISTS processes (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+"""
+
+EXTRA_COLUMNS = {
+    "root_pid": "INTEGER REFERENCES processes(pid)",
+    "wait_target_pid": "INTEGER",
+    "wait_until": "REAL",
+    "wait_children_json": "TEXT",
+    "ready_since": "REAL NOT NULL DEFAULT 0",
+    "pause_requested": "INTEGER NOT NULL DEFAULT 0",
+}
+
+SCHEMA = """
 CREATE INDEX IF NOT EXISTS processes_parent ON processes(parent_pid);
+CREATE INDEX IF NOT EXISTS processes_root ON processes(root_pid);
 CREATE TABLE IF NOT EXISTS kernel_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pid INTEGER NOT NULL REFERENCES processes(pid),
@@ -88,6 +102,56 @@ CREATE INDEX IF NOT EXISTS ipc_inbox ON ipc_messages(to_pid, is_read, id);
 """
 
 
+async def _migrate_processes(conn: aiosqlite.Connection) -> None:
+    # SQLite ADD COLUMN cannot widen the legacy status CHECK. Rebuild the
+    # constrained table once, leaving all referring tables and IDs in place.
+    await conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        await conn.execute(PROCESS_TABLE)
+        definition = (await _rows(conn, "SELECT sql FROM sqlite_master WHERE name='processes'"))[0]["sql"]
+        columns = {r["name"] for r in await _rows(conn, "PRAGMA table_info(processes)")}
+        if "WAITING_CHILD" not in definition:
+            indexes = await _rows(conn, "SELECT sql FROM sqlite_master WHERE tbl_name='processes' "
+                                        "AND type IN ('index','trigger') AND sql IS NOT NULL")
+            sequence = await _rows(conn, "SELECT seq FROM sqlite_sequence WHERE name='processes'")
+            await conn.execute(PROCESS_TABLE.replace("EXISTS processes (", "EXISTS processes_new ("))
+            base = {r["name"] for r in await _rows(conn, "PRAGMA table_info(processes_new)")}
+            for name in columns - base:
+                await conn.execute(f"ALTER TABLE processes_new ADD COLUMN {name} {EXTRA_COLUMNS[name]}")
+            names = ", ".join(sorted(columns))
+            await conn.execute(f"INSERT INTO processes_new ({names}) SELECT {names} FROM processes")
+            await conn.execute("DROP TABLE processes")
+            await conn.execute("ALTER TABLE processes_new RENAME TO processes")
+            if sequence:
+                await conn.execute("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='processes'",
+                                   (sequence[0]["seq"],))
+            for row in indexes:
+                await conn.execute(row["sql"])
+        for name, declaration in EXTRA_COLUMNS.items():
+            if name not in columns:
+                await conn.execute(f"ALTER TABLE processes ADD COLUMN {name} {declaration}")
+        if "ready_since" not in columns:
+            await conn.execute("UPDATE processes SET ready_since=coalesce(strftime('%s',updated_at),0) "
+                               "WHERE status='READY'")
+        await conn.execute("""
+            WITH RECURSIVE roots(pid, root) AS (
+                SELECT pid,pid FROM processes WHERE parent_pid IS NULL
+                UNION ALL SELECT p.pid,r.root FROM processes p JOIN roots r ON p.parent_pid=r.pid
+            )
+            UPDATE processes SET root_pid=(SELECT root FROM roots WHERE roots.pid=processes.pid)
+            WHERE root_pid IS NULL
+        """)
+        if await _rows(conn, "PRAGMA foreign_key_check"):
+            raise ValueError("Invalid references after process migration")
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    finally:
+        await conn.execute("PRAGMA foreign_keys=ON")
+
+
 class SQLiteStorage:
     """One connection, serialized transactions; one active kernel per database."""
 
@@ -111,6 +175,7 @@ class SQLiteStorage:
                 ):
                     async with conn.execute(pragma):
                         pass
+                await _migrate_processes(conn)
                 await conn.executescript(SCHEMA)
                 # Older databases stored zero for messages without an estimate.
                 await conn.execute(
@@ -241,7 +306,9 @@ class SQLiteTransaction:
             f"INSERT INTO processes ({columns}) VALUES ({placeholders})", tuple(data.values())
         ) as cursor:
             pid = cursor.lastrowid
-        created = ACB.model_validate({**acb.model_dump(), "pid": pid})
+        root = (await self.get_process(acb.parent_pid)).root_pid if acb.parent_pid else pid
+        await self.conn.execute("UPDATE processes SET root_pid=? WHERE pid=?", (root, pid))
+        created = ACB.model_validate({**acb.model_dump(), "pid": pid, "root_pid": root})
         await self._append_messages(created, [{"role": "user", "content": acb.goal}])
         await self.append_events(created.pid, created.updated_at, events)
         return created
@@ -277,6 +344,29 @@ class SQLiteTransaction:
                  message.get("is_paged_out", 0), acb.updated_at),
             ):
                 pass
+
+    async def get_process(self, pid: int) -> ACB:
+        rows = await _rows(self.conn, "SELECT * FROM processes WHERE pid=?", pid)
+        if not rows:
+            raise KeyError(f"Unknown PID {pid}")
+        return ACB.model_validate(rows[0])
+
+    async def descendants(self, pid: int) -> list[ACB]:
+        rows = await _rows(self.conn, """
+            WITH RECURSIVE tree(pid, depth) AS (
+                SELECT pid,0 FROM processes WHERE pid=?
+                UNION ALL SELECT p.pid,t.depth+1 FROM processes p JOIN tree t ON p.parent_pid=t.pid
+            )
+            SELECT p.* FROM processes p JOIN tree t ON p.pid=t.pid ORDER BY t.depth,p.pid
+        """, pid)
+        return [ACB.model_validate(row) for row in rows]
+
+    async def tree_remaining(self, root_pid: int) -> int:
+        rows = await _rows(self.conn, """
+            SELECT (SELECT token_budget FROM processes WHERE pid=?) - sum(token_used) AS remaining
+            FROM processes WHERE root_pid=?
+        """, root_pid, root_pid)
+        return rows[0]["remaining"]
 
     async def spawn_limits(self, pid: int) -> tuple[int, int]:
         rows = await _rows(self.conn, """

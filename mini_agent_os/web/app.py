@@ -126,6 +126,8 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
             "workspace_root": str(Path(workspace_root).resolve()),
             "counts": counts,
             "total_tokens": sum(p.token_used for p in rows),
+            "max_concurrent_llm": kernel.config.scheduler.max_concurrent_llm,
+            "shared_tree_budget": kernel.config.scheduler.shared_tree_budget,
             "running": not app.state.runner.done(),
         }
 
@@ -145,8 +147,11 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
     async def detail(pid: PID):
         process = await kernel.storage.get_process(pid)
         counts = await kernel.storage.process_counts(pid)
-        children = [process_view(p) for p in await kernel.storage.list_processes() if p.parent_pid == pid]
-        return dict(process_view(process), children=children,
+        rows = await kernel.storage.list_processes()
+        children = [process_view(p) for p in rows if p.parent_pid == pid]
+        root = next(p for p in rows if p.pid == process.root_pid)
+        used = sum(p.token_used for p in rows if p.root_pid == root.pid)
+        return dict(process_view(process), children=children, tree_token_used=used, tree_token_budget=root.token_budget,
                     events=await kernel.storage.get_events(pid, limit=50),
                     memory_pages_count=counts["memory_pages"], unread_ipc_count=counts["unread_ipc"])
 
@@ -157,8 +162,11 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
             expected = request.headers.get("if-match")
             if expected and expected != f'"{current.updated_at}"':
                 raise HTTPException(409, "Process changed. Review the current request.")
-            await action(pid, *args, **kwargs)
-            return process_view(await kernel.storage.get_process(pid))
+            result = await action(pid, *args, **kwargs)
+            data = process_view(await kernel.storage.get_process(pid))
+            if isinstance(result, list):
+                data["killed_pids"] = result
+            return data
 
     @app.post("/api/processes/{pid}/approve")
     async def approve(pid: PID, request: Request):
@@ -175,6 +183,18 @@ def create_app(kernel: Kernel, *, workspace_root: str | Path = "workspaces") -> 
     @app.post("/api/processes/{pid}/kill")
     async def kill(pid: PID, request: Request):
         return await control(pid, request, kernel.kill)
+
+    @app.post("/api/processes/{pid}/pause")
+    async def pause(pid: PID, request: Request):
+        return await control(pid, request, kernel.pause)
+
+    @app.post("/api/processes/{pid}/resume")
+    async def resume(pid: PID, request: Request):
+        return await control(pid, request, kernel.resume)
+
+    @app.post("/api/processes/{pid}/kill-tree")
+    async def kill_tree(pid: PID, request: Request):
+        return await control(pid, request, kernel.kill_tree)
 
     @app.get("/api/events/stream")
     async def events():

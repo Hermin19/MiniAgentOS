@@ -77,7 +77,7 @@ class TeamDemoDriver(BaseLLMDriver):
         if step < 2:
             return call("sys_spawn", goal=("north", "south")[step])
         if step < 4:
-            return call("sys_list_children")
+            return call("sys_wait_child")
         if step == 4:
             return call("sys_recall_memory", query="north")
         if step == 5:

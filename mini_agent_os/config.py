@@ -19,12 +19,24 @@ class MemoryConfig(BaseModel):
     keep_recent_messages: int = Field(default=4, ge=0)
 
 
+class SchedulerConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+    aging_interval_sec: float = Field(default=5.0, gt=0)
+    aging_step: int = Field(default=1, ge=0)
+    min_effective_priority: int = Field(default=0, ge=0)
+    max_concurrent_llm: int = Field(default=1, ge=1)
+    shared_tree_budget: bool = True
+    cascade_on_quota: bool = True
+
+
 class KernelConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     database_path: Path = Path("mini_agent_os.db")
     ipc: IPCConfig = Field(default_factory=IPCConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     default_priority: int = Field(default=5, ge=0, strict=True)
     default_token_budget: int = Field(default=5000, ge=0, strict=True)
     default_max_steps: int = Field(default=20, ge=0, strict=True)
